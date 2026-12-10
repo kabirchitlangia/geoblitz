@@ -204,3 +204,58 @@ export function formatLatLon(lonLat: [number, number] | null): string {
   return `${latStr}° ${latDir}, ${lonStr}° ${lonDir}`;
 }
 
+export function formatCoordinateDrop(lonLat: [number, number]): string {
+  const [lon, lat] = lonLat;
+  const latDir = lat >= 0 ? 'N' : 'S';
+  const lonDir = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}° ${latDir}, ${Math.abs(lon).toFixed(2)}° ${lonDir}`;
+}
+
+/**
+ * Exact antipodal point on the opposite side of Earth.
+ */
+export function computeAntipode(lonLat: [number, number]): [number, number] {
+  const [lon, lat] = lonLat;
+  const antiLon = lon > 0 ? lon - 180 : lon + 180;
+  return [antiLon, -lat];
+}
+
+/**
+ * Computes spherical forward azimuth (0°–360°, clockwise from true North)
+ * from `from` [lon, lat] to `to` [lon, lat].
+ */
+export function computeForwardAzimuth(
+  from: [number, number],
+  to: [number, number]
+): number {
+  const rad = Math.PI / 180;
+  const phi1 = from[1] * rad;
+  const phi2 = to[1] * rad;
+  const dLambda = (to[0] - from[0]) * rad;
+
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+export function bearingToCardinal(deg: number): string {
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
+  return dirs[idx];
+}
+
+export function formatDistanceBand(km: number): string {
+  if (km < 80) return '< 80 km';
+  if (km < 200) return '~80–200 km';
+  if (km < 350) return '~200–350 km';
+  if (km < 550) return '~350–550 km';
+  if (km < 900) return '~550–900 km';
+  if (km < 1500) return '~900–1,500 km';
+  if (km < 2800) return '~1,500–2,800 km';
+  if (km < 5500) return '~2,800–5,500 km';
+  return '> 5,500 km';
+}
+

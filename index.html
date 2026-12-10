@@ -1,332 +1,385 @@
 <!DOCTYPE html>
 <html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GeoBlitz Arcade v2.0 — Tactile Cartographic Geography Game</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Full-bleed Raised-Relief Tactile Atlas SVG -->
+      <svg id="atlas-svg" aria-label="Interactive World Atlas Map"></svg>
 
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GeoBlitz Arcade — Tactile Cartographic Geography Game</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap"
-    rel="stylesheet" />
-</head>
+      <!-- Cryo-Compass Frosted Viewport Edge Vignette -->
+      <div id="cryo-vignette" class="cryo-vignette" aria-hidden="true"></div>
 
-<body>
-  <div id="app">
-    <!-- Full-bleed Raised-Relief Tactile Atlas SVG -->
-    <svg id="atlas-svg" aria-label="Interactive World Atlas Map"></svg>
-
-    <!-- Minimalist TopoJSON Loading Overlay -->
-    <div id="loading-overlay" class="modal-backdrop">
-      <div class="glass-panel loading-card">
-        <div class="compass-spinner" aria-hidden="true"></div>
-        <div class="loading-title">CHARTING TOPOLOGY</div>
-        <div class="loading-sub">Loading 1:50m world cartography…</div>
-      </div>
-    </div>
-
-    <!-- Active Gameplay Floating HUD -->
-    <header id="gameplay-hud" class="hud-top hidden">
-      <!-- Top-Left: Wave & Distance Error HP Bar -->
-      <div class="glass-panel hud-pill hud-left">
-        <div class="hud-left-top">
-          <button id="btn-menu" class="icon-btn" title="Return to Region Select" aria-label="Menu">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
-              stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 10.5 12 3l9 7.5" />
-              <path d="M5 10v10h14V10" />
-            </svg>
-          </button>
-          <span id="hud-region-tag" class="region-tag">EUROPE</span>
-          <span id="hud-wave-label" class="mono wave-label">WAVE 1 · 1/8</span>
-        </div>
-        <div class="hp-row" id="hp-container">
-          <div class="hp-header">
-            <span class="hp-caption">ERROR MARGIN HP</span>
-            <span id="hud-hp-text" class="mono hp-value">1,000 km</span>
-          </div>
-          <div class="hp-segments" id="hp-segments" aria-label="Health Bar">
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-            <div class="hp-seg"></div>
-          </div>
+      <!-- Minimalist TopoJSON Loading Overlay -->
+      <div id="loading-overlay" class="modal-backdrop">
+        <div class="glass-panel loading-card">
+          <div class="compass-spinner" aria-hidden="true"></div>
+          <div class="loading-title">CHARTING TOPOLOGY</div>
+          <div class="loading-sub">Loading 1:50m world cartography…</div>
         </div>
       </div>
 
-      <!-- Top-Center: Active Target Prompt & Shot Clock -->
-      <div class="glass-panel hud-pill hud-center" id="prompt-card">
-        <div class="prompt-meta-row">
-          <span id="prompt-type-badge" class="prompt-badge">LOCATE NATION</span>
-          <span id="hud-timer" class="mono timer-readout">12.0s</span>
-        </div>
-        <div id="prompt-target-text" class="prompt-target">Ready</div>
-        <div class="timer-track">
-          <div id="timer-bar" class="timer-fill"></div>
-        </div>
-      </div>
-
-      <!-- Top-Right: Score, Combo, Session Best & Controls -->
-      <div class="glass-panel hud-pill hud-right">
-        <div class="score-row">
-          <div class="score-block">
-            <span class="mini-label">SCORE</span>
-            <span id="hud-score" class="mono score-value">0</span>
-          </div>
-          <div class="combo-block">
-            <span id="hud-multiplier" class="mono multiplier-badge">1×</span>
-            <span id="hud-streak" class="mono streak-label">0 STREAK</span>
-          </div>
-          <div class="hud-actions">
-            <button id="btn-reset-cam" class="icon-btn" title="Reset Framing [R]" aria-label="Reset Framing">
-              <span class="mono key-mini">R</span>
-            </button>
-            <button id="btn-mute" class="icon-btn" title="Toggle Sound [M]" aria-label="Toggle Sound">
-              <svg id="icon-sound-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-              </svg>
-              <svg id="icon-sound-off" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                <line x1="23" y1="9" x2="17" y2="15" />
-                <line x1="17" y1="9" x2="23" y2="15" />
+      <!-- Active Gameplay Floating HUD -->
+      <header id="gameplay-hud" class="hud-top hidden">
+        <!-- Top-Left: Wave & Distance Error HP Bar -->
+        <div class="glass-panel hud-pill hud-left">
+          <div class="hud-left-top">
+            <button id="btn-menu" class="icon-btn" title="Return to Region Select" aria-label="Menu">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 10.5 12 3l9 7.5" />
+                <path d="M5 10v10h14V10" />
               </svg>
             </button>
+            <span id="hud-region-tag" class="region-tag">EUROPE</span>
+            <span id="hud-wave-label" class="mono wave-label">WAVE 1 · 1/8</span>
           </div>
-        </div>
-        <div id="session-best-row" class="session-best-row">
-          <span class="session-best-label">SESSION BEST:</span>
-          <span id="hud-session-best" class="mono session-best-val">0</span>
-        </div>
-      </div>
-    </header>
-
-    <!-- Wave Transition Banner -->
-    <div id="wave-banner" class="wave-banner hidden" aria-live="polite">
-      <div class="glass-panel wave-banner-card">
-        <div id="wave-banner-kicker" class="mono wave-kicker">WAVE 1</div>
-        <div id="wave-banner-title" class="wave-title">Cartographer's Warm-Up</div>
-        <div id="wave-banner-sub" class="mono wave-sub">BORDERS VISIBLE · 12.0s CLOCK</div>
-        <div id="wave-heal-badge" class="mono wave-heal hidden">+150 km WAVE CLEAR REPAIR</div>
-      </div>
-    </div>
-
-    <!-- Bottom-Center: Arcade Power-Up Dock -->
-    <div id="powerup-dock" class="hud-bottom-center hidden">
-      <div class="glass-panel powerup-bar">
-        <div class="charge-tracker" title="Earn 1 charge every 5 consecutive hits (max 3)">
-          <div class="charge-header">
-            <span class="mini-label">CHARGES</span>
-            <span id="charge-count-text" class="mono charge-num">0/3</span>
-          </div>
-          <div class="charge-pips" id="charge-pips">
-            <span class="charge-pip"></span>
-            <span class="charge-pip"></span>
-            <span class="charge-pip"></span>
-          </div>
-          <div class="streak-charge-dots" id="streak-charge-dots">
-            <span class="sc-dot"></span>
-            <span class="sc-dot"></span>
-            <span class="sc-dot"></span>
-            <span class="sc-dot"></span>
-            <span class="sc-dot"></span>
+          <div class="hp-row" id="hp-container">
+            <div class="hp-header">
+              <span class="hp-caption">ERROR MARGIN HP</span>
+              <span id="hud-hp-text" class="mono hp-value">1,000 km</span>
+            </div>
+            <div class="hp-segments" id="hp-segments" aria-label="Health Bar">
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+              <div class="hp-seg"></div>
+            </div>
           </div>
         </div>
 
-        <div class="powerup-divider"></div>
-
-        <button id="pu-border-pulse" class="powerup-btn" disabled>
-          <span class="mono pu-key">1</span>
-          <div class="pu-info">
-            <span class="pu-name">Border Pulse</span>
-            <span class="pu-desc">Sonar 2.5s</span>
+        <!-- Top-Center: Active Target Prompt & Shot Clock -->
+        <div class="glass-panel hud-pill hud-center" id="prompt-card">
+          <div class="prompt-meta-row">
+            <span id="prompt-type-badge" class="prompt-badge">LOCATE NATION</span>
+            <span id="hud-timer" class="mono timer-readout">12.0s</span>
           </div>
-          <div class="pu-active-bar" id="pu-bar-border"></div>
-        </button>
-
-        <button id="pu-sniper-zoom" class="powerup-btn" disabled>
-          <span class="mono pu-key">2</span>
-          <div class="pu-info">
-            <span class="pu-name">X-Ray Optic</span>
-            <span class="pu-desc">5× Borders 6s</span>
-          </div>
-          <div class="pu-active-bar" id="pu-bar-sniper"></div>
-        </button>
-
-        <button id="pu-shield-repair" class="powerup-btn" disabled>
-          <span class="mono pu-key">3</span>
-          <div class="pu-info">
-            <span class="pu-name">Shield Repair</span>
-            <span class="pu-desc">+250 km HP</span>
-          </div>
-        </button>
-      </div>
-    </div>
-
-    <!-- Bottom-Left: Live Navigation Reticle Coordinates -->
-    <div id="telemetry-pill" class="glass-panel telemetry-pill">
-      <span class="reticle-dot" aria-hidden="true"></span>
-      <span id="telemetry-coords" class="mono">---</span>
-      <span id="telemetry-compass" class="mono compass-chip">N ↑</span>
-    </div>
-
-    <!-- Bottom-Right: Instant ADS Loupe & Smooth Zoom Controls -->
-    <div id="camera-controls-pill" class="glass-panel camera-controls-pill hidden">
-      <button id="btn-loupe-toggle" class="loupe-toggle-btn" title="Hold Shift, Right-Click, or press Z for 3.5× Magnifier">
-        <span class="loupe-dot" aria-hidden="true"></span>
-        <span>LOUPE</span>
-        <span class="mono key-tag">SHIFT / Z</span>
-      </button>
-      <div class="cam-divider"></div>
-      <button id="btn-zoom-out" class="cam-btn mono" title="Zoom Out [-]" aria-label="Zoom Out">−</button>
-      <span id="zoom-level-readout" class="mono zoom-readout">1.0×</span>
-      <button id="btn-zoom-in" class="cam-btn mono" title="Zoom In [+]" aria-label="Zoom In">+</button>
-    </div>
-
-    <!-- Start Screen Overlay -->
-    <div id="start-overlay" class="modal-backdrop hidden">
-      <div class="glass-panel start-card">
-        <div class="brand-header">
-          <div class="brand-kicker mono">RAISED-RELIEF CARTOGRAPHIC ARCADE</div>
-          <h1 class="brand-title">GeoBlitz <span class="brand-accent">Arcade</span></h1>
-          <p class="brand-desc">
-            Pinpoint nations by border, capital, or trivia. Distance error drains your 1,000 km HP pool—chain streaks
-            for multipliers and tactical optics.
-          </p>
-        </div>
-
-        <div class="record-badges-row">
-          <div class="record-badge">
-            <span class="mini-label">SESSION HIGH SCORE</span>
-            <span id="start-session-best" class="mono record-val gold">0</span>
-          </div>
-          <div class="record-badge">
-            <span class="mini-label">ALL-TIME PERSONAL BEST</span>
-            <span id="start-alltime-best" class="mono record-val">0</span>
+          <div id="prompt-target-text" class="prompt-target">Ready</div>
+          <div class="timer-track">
+            <div id="timer-bar" class="timer-fill"></div>
           </div>
         </div>
 
-        <div class="selector-group">
-          <div class="selector-label">THEATER / REGION</div>
-          <div class="region-grid" id="region-selector">
-            <button class="chip-btn active" data-region="Europe">
-              <span class="chip-name">Europe</span>
-              <span class="mono chip-count" data-count-for="Europe">44</span>
-            </button>
-            <button class="chip-btn" data-region="World">
-              <span class="chip-name">World</span>
-              <span class="mono chip-count" data-count-for="World">195</span>
-            </button>
-            <button class="chip-btn" data-region="Asia">
-              <span class="chip-name">Asia</span>
-              <span class="mono chip-count" data-count-for="Asia">49</span>
-            </button>
-            <button class="chip-btn" data-region="Americas">
-              <span class="chip-name">Americas</span>
-              <span class="mono chip-count" data-count-for="Americas">35</span>
-            </button>
-            <button class="chip-btn" data-region="Africa">
-              <span class="chip-name">Africa</span>
-              <span class="mono chip-count" data-count-for="Africa">54</span>
-            </button>
+        <!-- Top-Right: Score, Combo/Overdrive, Session Best & Controls -->
+        <div class="glass-panel hud-pill hud-right">
+          <div class="score-row">
+            <div class="score-block">
+              <span class="mini-label">SCORE</span>
+              <span id="hud-score" class="mono score-value">0</span>
+            </div>
+            <div class="combo-block">
+              <div class="multiplier-wrap">
+                <span id="hud-multiplier" class="mono multiplier-badge">1×</span>
+                <span id="hud-overdrive-tag" class="mono overdrive-tag hidden">OVERDRIVE</span>
+              </div>
+              <span id="hud-streak" class="mono streak-label">0 STREAK</span>
+            </div>
+            <div class="hud-actions">
+              <button id="btn-reset-cam" class="icon-btn" title="Re-center Framing [C]" aria-label="Re-center Framing">
+                <span class="mono key-mini">C</span>
+              </button>
+              <button id="btn-mute" class="icon-btn" title="Toggle Sound [M]" aria-label="Toggle Sound">
+                <svg id="icon-sound-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                </svg>
+                <svg id="icon-sound-off" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <line x1="23" y1="9" x2="17" y2="15" />
+                  <line x1="17" y1="9" x2="23" y2="15" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div id="session-best-row" class="session-best-row">
+            <span class="session-best-label">SESSION BEST:</span>
+            <span id="hud-session-best" class="mono session-best-val">0</span>
           </div>
         </div>
+      </header>
 
-        <div class="selector-group">
-          <div class="selector-label">GAME MODE</div>
-          <div class="mode-grid" id="mode-selector">
-            <button class="mode-btn active" data-mode="arcade">
-              <div class="mode-title">Arcade Waves</div>
-              <div class="mode-sub">1,000 km HP · Shot clock · No-Outlines &amp; Rotated waves</div>
-            </button>
-            <button class="mode-btn" data-mode="zen">
-              <div class="mode-title">Zen Atlas</div>
-              <div class="mode-sub">Untimed practice · Distance arcs &amp; free tactical optics</div>
-            </button>
-          </div>
-        </div>
-
-        <button id="btn-start-run" class="primary-cta">
-          <span>START RUN</span>
-          <span class="mono cta-key">SPACE</span>
-        </button>
-
-        <div class="shortcut-strip mono">
-          <span>[SHIFT / R-CLICK / Z] 3.5× Loupe</span>
-          <span>[+/-] Zoom</span>
-          <span>[1-3] Power-Ups</span>
-          <span>[R] Reset</span>
-          <span>[M] Audio</span>
+      <!-- Wave Transition Banner -->
+      <div id="wave-banner" class="wave-banner hidden" aria-live="polite">
+        <div class="glass-panel wave-banner-card">
+          <div id="wave-banner-kicker" class="mono wave-kicker">WAVE 1</div>
+          <div id="wave-banner-title" class="wave-title">Cartographer's Warm-Up</div>
+          <div id="wave-banner-sub" class="mono wave-sub">BORDERS VISIBLE · 12.0s CLOCK</div>
+          <div id="wave-heal-badge" class="mono wave-heal hidden">+150 km WAVE CLEAR REPAIR</div>
         </div>
       </div>
-    </div>
 
-    <!-- Game Over Summary Overlay -->
-    <div id="gameover-overlay" class="modal-backdrop hidden">
-      <div class="glass-panel gameover-card">
-        <div class="gameover-header">
-          <div id="gameover-record-badges" class="record-alert-row"></div>
-          <div class="brand-kicker mono">EXPEDITION TERMINATED</div>
-          <h2 class="gameover-title">Run Debrief</h2>
-        </div>
+      <!-- Bottom-Center: Arcade Power-Ups [1-4] + Compass Ping [SPACE] -->
+      <div id="powerup-dock" class="hud-bottom-center hidden">
+        <div class="glass-panel powerup-bar">
+          <div class="charge-tracker" title="Earn 1 charge every 5 consecutive hits (max 3)">
+            <div class="charge-header">
+              <span class="mini-label">CHARGES</span>
+              <span id="charge-count-text" class="mono charge-num">0/3</span>
+            </div>
+            <div class="charge-pips" id="charge-pips">
+              <span class="charge-pip"></span>
+              <span class="charge-pip"></span>
+              <span class="charge-pip"></span>
+            </div>
+            <div class="streak-charge-dots" id="streak-charge-dots">
+              <span class="sc-dot"></span>
+              <span class="sc-dot"></span>
+              <span class="sc-dot"></span>
+              <span class="sc-dot"></span>
+              <span class="sc-dot"></span>
+            </div>
+          </div>
 
-        <div class="stats-grid">
-          <div class="stat-box primary-stat">
-            <span class="mini-label">FINAL SCORE</span>
-            <span id="go-score" class="mono stat-big">0</span>
-          </div>
-          <div class="stat-box">
-            <span class="mini-label">WAVE REACHED</span>
-            <span id="go-wave" class="mono stat-med">1</span>
-          </div>
-          <div class="stat-box">
-            <span class="mini-label">BEST STREAK</span>
-            <span id="go-streak" class="mono stat-med">0</span>
-          </div>
-          <div class="stat-box">
-            <span class="mini-label">ACCURACY</span>
-            <span id="go-accuracy" class="mono stat-med">0%</span>
-          </div>
-        </div>
+          <div class="powerup-divider"></div>
 
-        <div class="record-compare-row">
-          <div class="record-badge">
-            <span class="mini-label">SESSION BEST</span>
-            <span id="go-session-best" class="mono record-val gold">0</span>
-          </div>
-          <div class="record-badge">
-            <span class="mini-label">ALL-TIME BEST</span>
-            <span id="go-alltime-best" class="mono record-val">0</span>
-          </div>
-        </div>
-
-        <div class="recent-runs-section">
-          <div class="selector-label">RECENT RUNS (TOP 5)</div>
-          <div id="go-recent-runs" class="recent-runs-list mono"></div>
-        </div>
-
-        <div class="gameover-actions">
-          <button id="btn-replay" class="primary-cta">
-            <span>PLAY AGAIN</span>
-            <span class="mono cta-key">SPACE</span>
+          <button id="pu-border-pulse" class="powerup-btn" disabled title="Border Pulse [1] — Sonar reveals borders for 2.5s">
+            <span class="mono pu-key">1</span>
+            <div class="pu-info">
+              <span class="pu-name">Pulse</span>
+              <span class="pu-desc">2.5s</span>
+            </div>
+            <div class="pu-active-bar" id="pu-bar-border"></div>
           </button>
-          <button id="btn-change-region" class="secondary-cta">CHANGE REGION</button>
+
+          <button id="pu-sniper-zoom" class="powerup-btn" disabled title="X-Ray Sniper Zoom [2] — 5× Optic pierces No-Outlines for 6s">
+            <span class="mono pu-key">2</span>
+            <div class="pu-info">
+              <span class="pu-name">X-Ray</span>
+              <span class="pu-desc">5× 6s</span>
+            </div>
+            <div class="pu-active-bar" id="pu-bar-sniper"></div>
+          </button>
+
+          <button id="pu-shield-repair" class="powerup-btn" disabled title="Shield Repair [3] — Restore +250 km HP">
+            <span class="mono pu-key">3</span>
+            <div class="pu-info">
+              <span class="pu-name">Repair</span>
+              <span class="pu-desc">+250 km</span>
+            </div>
+          </button>
+
+          <button id="pu-cryo-compass" class="powerup-btn" disabled title="Cryo-Compass [4] — Freeze shot clock for 5.0s">
+            <span class="mono pu-key">4</span>
+            <div class="pu-info">
+              <span class="pu-name">Cryo</span>
+              <span class="pu-desc">Freeze 5s</span>
+            </div>
+            <div class="pu-active-bar cryo-bar" id="pu-bar-cryo"></div>
+          </button>
+
+          <div class="powerup-divider"></div>
+
+          <button id="btn-compass-ping" class="powerup-btn ping-btn" disabled title="Compass Bearing Ping [SPACE] — Sacrifice 50 km HP for bearing & distance band">
+            <span class="mono pu-key ping-key">SPC</span>
+            <div class="pu-info">
+              <span class="pu-name">Ping</span>
+              <span id="ping-cost-label" class="pu-desc">-50 km</span>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <!-- Bottom-Left: Live Navigation Reticle Coordinates -->
+      <div id="telemetry-pill" class="glass-panel telemetry-pill">
+        <span class="reticle-dot" aria-hidden="true"></span>
+        <span id="telemetry-coords" class="mono">---</span>
+        <span id="telemetry-compass" class="mono compass-chip">N ↑</span>
+      </div>
+
+      <!-- Bottom-Right: Instant ADS Loupe & Smooth Zoom Controls -->
+      <div id="camera-controls-pill" class="glass-panel camera-controls-pill hidden">
+        <button id="btn-loupe-toggle" class="loupe-toggle-btn" title="Hold Shift, Right-Click, or press Z for 3.5× Magnifier">
+          <span class="loupe-dot" aria-hidden="true"></span>
+          <span>LOUPE</span>
+          <span class="mono key-tag">SHIFT/Z</span>
+        </button>
+        <div class="cam-divider"></div>
+        <button id="btn-zoom-out" class="cam-btn mono" title="Zoom Out [-]" aria-label="Zoom Out">−</button>
+        <span id="zoom-level-readout" class="mono zoom-readout">1.0×</span>
+        <button id="btn-zoom-in" class="cam-btn mono" title="Zoom In [+]" aria-label="Zoom In">+</button>
+      </div>
+
+      <!-- Start Screen Overlay -->
+      <div id="start-overlay" class="modal-backdrop hidden">
+        <div class="glass-panel start-card">
+          <div class="brand-header">
+            <div class="brand-kicker mono">RAISED-RELIEF CARTOGRAPHIC ARCADE · V2.0</div>
+            <h1 class="brand-title">GeoBlitz <span class="brand-accent">Arcade</span></h1>
+            <p class="brand-desc">
+              Pinpoint nations by border, capital, coordinates, or antipode. Chain streaks for 5× Overdrive and tactical optics.
+            </p>
+          </div>
+
+          <div class="record-badges-row">
+            <div class="record-badge">
+              <span class="mini-label">SESSION HIGH SCORE</span>
+              <span id="start-session-best" class="mono record-val gold">0</span>
+            </div>
+            <div class="record-badge">
+              <span class="mini-label">ALL-TIME PERSONAL BEST</span>
+              <span id="start-alltime-best" class="mono record-val">0</span>
+            </div>
+          </div>
+
+          <!-- Session Nemesis Callout (visible once a miss occurs in session) -->
+          <div id="start-nemesis-pill" class="nemesis-pill hidden">
+            <span class="nemesis-label mono">SESSION NEMESIS:</span>
+            <span id="start-nemesis-text" class="mono nemesis-value">---</span>
+          </div>
+
+          <div class="selector-group">
+            <div class="selector-label">THEATER / REGION</div>
+            <div class="region-grid" id="region-selector">
+              <button class="chip-btn active" data-region="Europe">
+                <span class="chip-name">Europe</span>
+                <span class="mono chip-count" data-count-for="Europe">44</span>
+              </button>
+              <button class="chip-btn" data-region="World">
+                <span class="chip-name">World</span>
+                <span class="mono chip-count" data-count-for="World">195</span>
+              </button>
+              <button class="chip-btn" data-region="Asia">
+                <span class="chip-name">Asia</span>
+                <span class="mono chip-count" data-count-for="Asia">49</span>
+              </button>
+              <button class="chip-btn" data-region="Americas">
+                <span class="chip-name">Americas</span>
+                <span class="mono chip-count" data-count-for="Americas">35</span>
+              </button>
+              <button class="chip-btn" data-region="Africa">
+                <span class="chip-name">Africa</span>
+                <span class="mono chip-count" data-count-for="Africa">54</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="selector-group">
+            <div class="selector-label">GAME MODE</div>
+            <div class="mode-grid three-modes" id="mode-selector">
+              <button class="mode-btn active" data-mode="arcade">
+                <div class="mode-title">Arcade Waves</div>
+                <div class="mode-sub">HP pool · Mystery Drops · 5× Overdrive</div>
+              </button>
+              <button class="mode-btn" data-mode="border_hop">
+                <div class="mode-title">Border-Hop</div>
+                <div class="mode-sub">Expand via neighbors · +75 Landlocked</div>
+              </button>
+              <button class="mode-btn" data-mode="zen">
+                <div class="mode-title">Zen Atlas</div>
+                <div class="mode-sub">Untimed practice · Free optics &amp; pings</div>
+              </button>
+            </div>
+          </div>
+
+          <div class="start-cta-row">
+            <button id="btn-start-run" class="primary-cta">
+              <span>START RUN</span>
+              <span class="mono cta-key">SPACE</span>
+            </button>
+            <button id="btn-start-revenge" class="revenge-cta hidden">
+              <span>REVENGE RUN</span>
+              <span class="mono cta-key">R</span>
+            </button>
+          </div>
+
+          <div class="shortcut-strip mono">
+            <span>[SHIFT/R-CLK/Z] 3.5× Loupe</span>
+            <span>[SPACE] Compass Ping</span>
+            <span>[1-4] Power-Ups</span>
+            <span>[C] Center</span>
+            <span>[M] Audio</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Game Over Summary Overlay (Mini Atlas Debrief + Nemesis + Revenge Run) -->
+      <div id="gameover-overlay" class="modal-backdrop hidden">
+        <div class="glass-panel gameover-card">
+          <div class="gameover-header">
+            <div id="gameover-record-badges" class="record-alert-row"></div>
+            <div class="brand-kicker mono">EXPEDITION DEBRIEF</div>
+            <h2 class="gameover-title">Atlas Run Summary</h2>
+          </div>
+
+          <!-- Post-Run Mini Atlas Debrief Map -->
+          <div class="debrief-map-frame">
+            <svg id="debrief-minimap" class="debrief-minimap" aria-label="Post-run atlas debrief map"></svg>
+            <div class="debrief-legend mono">
+              <span><i class="leg-dot claimed"></i>Claimed</span>
+              <span><i class="leg-dot miss"></i>Miss Arcs</span>
+            </div>
+          </div>
+
+          <div id="go-nemesis-pill" class="nemesis-pill hidden">
+            <span class="nemesis-label mono">SESSION NEMESIS:</span>
+            <span id="go-nemesis-text" class="mono nemesis-value">---</span>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-box primary-stat">
+              <span class="mini-label">FINAL SCORE</span>
+              <span id="go-score" class="mono stat-big">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="mini-label">WAVE</span>
+              <span id="go-wave" class="mono stat-med">1</span>
+            </div>
+            <div class="stat-box">
+              <span class="mini-label">BEST STREAK</span>
+              <span id="go-streak" class="mono stat-med">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="mini-label">ACCURACY</span>
+              <span id="go-accuracy" class="mono stat-med">0%</span>
+            </div>
+          </div>
+
+          <div class="record-compare-row">
+            <div class="record-badge">
+              <span class="mini-label">SESSION BEST</span>
+              <span id="go-session-best" class="mono record-val gold">0</span>
+            </div>
+            <div class="record-badge">
+              <span class="mini-label">ALL-TIME BEST</span>
+              <span id="go-alltime-best" class="mono record-val">0</span>
+            </div>
+          </div>
+
+          <div class="recent-runs-section">
+            <div class="selector-label">RECENT RUNS (TOP 5)</div>
+            <div id="go-recent-runs" class="recent-runs-list mono"></div>
+          </div>
+
+          <div class="gameover-actions">
+            <button id="btn-replay" class="primary-cta">
+              <span>PLAY AGAIN</span>
+              <span class="mono cta-key">SPACE</span>
+            </button>
+            <button id="btn-go-revenge" class="revenge-cta hidden">
+              <span>REVENGE</span>
+              <span class="mono cta-key">R</span>
+            </button>
+            <button id="btn-change-region" class="secondary-cta">MENU</button>
+          </div>
         </div>
       </div>
     </div>
-  </div>
 
-  <script type="module" src="/src/main.ts"></script>
-</body>
-
+    <script type="module" src="/src/main.ts"></script>
+  </body>
 </html>

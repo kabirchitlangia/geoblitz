@@ -3,6 +3,7 @@ import type { GeometryCollection, Topology } from 'topojson-specification';
 import worldAtlasUrl from 'world-atlas/countries-50m.json?url';
 import {
   BORDER_PULSE_DURATION_MS,
+  CRYO_COMPASS_DURATION_MS,
   GameEngine,
   MAX_HP_KM,
   SNIPER_ZOOM_DURATION_MS,
@@ -38,6 +39,10 @@ async function fetchWorldTopology(): Promise<
 
 function bootstrap(): void {
   const svgEl = document.getElementById('atlas-svg') as unknown as SVGSVGElement;
+  const debriefMinimapEl = document.getElementById(
+    'debrief-minimap'
+  ) as unknown as SVGSVGElement;
+  const cryoVignette = el('cryo-vignette');
   const loadingOverlay = el('loading-overlay');
   const startOverlay = el('start-overlay');
   const gameoverOverlay = el('gameover-overlay');
@@ -59,6 +64,7 @@ function bootstrap(): void {
   const timerBar = el('timer-bar');
   const hudScore = el('hud-score');
   const hudMultiplier = el('hud-multiplier');
+  const hudOverdriveTag = el('hud-overdrive-tag');
   const hudStreak = el('hud-streak');
   const sessionBestRow = el('session-best-row');
   const hudSessionBest = el('hud-session-best');
@@ -76,7 +82,7 @@ function bootstrap(): void {
   const waveBannerSub = el('wave-banner-sub');
   const waveHealBadge = el('wave-heal-badge');
 
-  // Power-Up Elements
+  // Power-Up & Compass Ping Elements
   const chargeCountText = el('charge-count-text');
   const chargePips = Array.from(
     el('charge-pips').querySelectorAll<HTMLElement>('.charge-pip')
@@ -87,12 +93,18 @@ function bootstrap(): void {
   const btnBorderPulse = el<HTMLButtonElement>('pu-border-pulse');
   const btnSniperZoom = el<HTMLButtonElement>('pu-sniper-zoom');
   const btnShieldRepair = el<HTMLButtonElement>('pu-shield-repair');
+  const btnCryoCompass = el<HTMLButtonElement>('pu-cryo-compass');
+  const btnCompassPing = el<HTMLButtonElement>('btn-compass-ping');
+  const pingCostLabel = el('ping-cost-label');
   const puBarBorder = el('pu-bar-border');
   const puBarSniper = el('pu-bar-sniper');
+  const puBarCryo = el('pu-bar-cryo');
 
   // Start Screen Elements
   const startSessionBest = el('start-session-best');
   const startAlltimeBest = el('start-alltime-best');
+  const startNemesisPill = el('start-nemesis-pill');
+  const startNemesisText = el('start-nemesis-text');
   const regionButtons = Array.from(
     el('region-selector').querySelectorAll<HTMLButtonElement>('.chip-btn')
   );
@@ -100,9 +112,12 @@ function bootstrap(): void {
     el('mode-selector').querySelectorAll<HTMLButtonElement>('.mode-btn')
   );
   const btnStartRun = el<HTMLButtonElement>('btn-start-run');
+  const btnStartRevenge = el<HTMLButtonElement>('btn-start-revenge');
 
   // Game Over Elements
   const gameoverRecordBadges = el('gameover-record-badges');
+  const goNemesisPill = el('go-nemesis-pill');
+  const goNemesisText = el('go-nemesis-text');
   const goScore = el('go-score');
   const goWave = el('go-wave');
   const goStreak = el('go-streak');
@@ -111,6 +126,7 @@ function bootstrap(): void {
   const goAlltimeBest = el('go-alltime-best');
   const goRecentRuns = el('go-recent-runs');
   const btnReplay = el<HTMLButtonElement>('btn-replay');
+  const btnGoRevenge = el<HTMLButtonElement>('btn-go-revenge');
   const btnChangeRegion = el<HTMLButtonElement>('btn-change-region');
 
   // Utility Buttons
@@ -135,30 +151,63 @@ function bootstrap(): void {
   let renderer!: MapRenderer;
   const engine = new GameEngine(sound, {
     onStateChange: () => renderUI(),
-    onWaveStart: (wave) => {
-      // Fit region with wave rotation angle (Wave 4+ Tectonic Sudden Death rotates map!)
+    onWaveStart: (wave, anchorCountry) => {
       renderer.fitRegion(engine.region, wave.rotationAngle, true);
       renderer.syncClaimedColors(engine.claimedIds);
+      renderer.updateTerritoryFusionBorders(
+        engine.mode === 'border_hop',
+        engine.claimedIds
+      );
+      renderer.setAntipodeBeacon(null);
+
+      if (anchorCountry) {
+        renderer.markAnchorCapital(anchorCountry);
+      }
 
       waveBannerKicker.textContent =
-        engine.mode === 'zen' ? `ZEN TOUR ${wave.waveNumber}` : `WAVE ${wave.waveNumber}`;
+        engine.mode === 'zen'
+          ? `ZEN TOUR ${wave.waveNumber}`
+          : engine.mode === 'border_hop'
+            ? `BORDER-HOP · WAVE ${wave.waveNumber}`
+            : `WAVE ${wave.waveNumber}`;
       waveBannerTitle.textContent = wave.name;
       waveBannerSub.textContent = wave.subtitle;
       waveHealBadge.classList.toggle(
         'hidden',
-        !(engine.mode === 'arcade' && wave.waveNumber > 1)
+        !(engine.mode !== 'zen' && wave.waveNumber > 1)
       );
-      if (engine.mode === 'arcade' && wave.waveNumber > 1) {
+      if (engine.mode !== 'zen' && wave.waveNumber > 1) {
         triggerHpHealPulse();
       }
       updateCompassBadge(wave.rotationAngle);
     },
     onPromptChange: (prompt) => {
       const isClue = prompt.promptType === 'clue';
-      promptTypeBadge.textContent = isClue ? 'GEOGRAPHY CLUE' : 'LOCATE NATION';
-      promptTypeBadge.classList.toggle('clue', isClue);
+      const isCoord = prompt.promptType === 'coordinate_drop';
+      const isAntipode = prompt.promptType === 'antipode';
+
+      promptTypeBadge.classList.remove('clue', 'mystery');
+      if (isCoord) {
+        promptTypeBadge.textContent = '2× COORDINATE DROP';
+        promptTypeBadge.classList.add('mystery');
+      } else if (isAntipode) {
+        promptTypeBadge.textContent = '2× ANTIPODE HUNTER';
+        promptTypeBadge.classList.add('mystery');
+      } else if (isClue) {
+        promptTypeBadge.textContent = 'GEOGRAPHY CLUE';
+        promptTypeBadge.classList.add('clue');
+      } else {
+        promptTypeBadge.textContent =
+          engine.mode === 'border_hop' ? 'EXPAND BORDER TO' : 'LOCATE NATION';
+      }
+
       promptTargetText.textContent = prompt.displayText;
-      promptTargetText.classList.toggle('is-clue', isClue);
+      promptTargetText.classList.toggle('is-clue', isClue || isAntipode);
+      promptTargetText.classList.toggle('mono', isCoord);
+
+      renderer.setAntipodeBeacon(
+        isAntipode && prompt.antipodeCoords ? prompt.antipodeCoords : null
+      );
 
       // Smoothly pull camera back to full regional overview if player zoomed in on previous prompt
       if (renderer.isCameraZoomedOrPanned()) {
@@ -166,14 +215,23 @@ function bootstrap(): void {
       }
     },
     onHitResult: (result) => {
+      renderer.setAntipodeBeacon(null);
       renderer.syncClaimedColors(engine.claimedIds);
+      renderer.updateTerritoryFusionBorders(
+        engine.mode === 'border_hop',
+        engine.claimedIds
+      );
       if (result.isHit) {
         renderer.showHitFeedback(result);
+        if (result.overdriveHealKm > 0) {
+          triggerHpHealPulse();
+        }
       } else {
         renderer.showMissFeedback(result);
       }
     },
     onTimeout: (country, hpLoss) => {
+      renderer.setAntipodeBeacon(null);
       renderer.showTimeoutFeedback(country, hpLoss);
     },
     onPowerUpTriggered: (type) => {
@@ -183,8 +241,23 @@ function bootstrap(): void {
         triggerHpHealPulse();
       }
     },
+    onCompassPing: (ping) => {
+      renderer.showCompassPing(ping);
+    },
     onGameOver: (info) => {
       resetLoupeState();
+      renderer.setAntipodeBeacon(null);
+      renderer.setOverdriveActive(false);
+      renderer.setCryoActive(false);
+
+      // Render Post-Run Mini Atlas Debrief Map
+      renderer.renderDebriefMiniMap(
+        debriefMinimapEl,
+        engine.region,
+        info.claimedIds,
+        info.runMisses
+      );
+
       gameoverRecordBadges.innerHTML = '';
       if (info.isNewSessionRecord) {
         const badge = document.createElement('span');
@@ -198,6 +271,16 @@ function bootstrap(): void {
         badge.textContent = 'NEW ALL-TIME BEST!';
         gameoverRecordBadges.appendChild(badge);
       }
+
+      const nemesis = engine.getSessionNemesis(false);
+      if (nemesis) {
+        goNemesisPill.classList.remove('hidden');
+        goNemesisText.textContent = `${nemesis.entry.name.toUpperCase()} (${nemesis.entry.totalPenaltyKm.toLocaleString()} km lost)`;
+      } else {
+        goNemesisPill.classList.add('hidden');
+      }
+
+      btnGoRevenge.classList.toggle('hidden', !engine.hasSessionMisses());
 
       goScore.textContent = info.score.toLocaleString();
       goWave.textContent = String(info.wave);
@@ -222,7 +305,8 @@ function bootstrap(): void {
           });
           row.innerHTML = `
             <span>${r.region}</span>
-            <span>Wave ${r.wave}</span>
+            <span>${r.mode || 'Arcade'}</span>
+            <span>W${r.wave}</span>
             <span>${dateLabel}</span>
             <span class="rr-score">${r.score.toLocaleString()}</span>
           `;
@@ -289,9 +373,12 @@ function bootstrap(): void {
     powerupDock.classList.toggle('hidden', !inRun);
     cameraControlsPill.classList.toggle('hidden', !inRun);
 
-    // Sync map border visibility & Optical Lens mode (X-Ray Power-Up > Free ADS Loupe)
+    // Sync map border visibility, Optical Lens mode, Overdrive rim & Cryo ocean/vignette
     const pulseActive = engine.isBorderPulseActive(now);
     const sniperActive = engine.isSniperZoomActive(now);
+    const cryoActive = inRun && engine.isCryoCompassActive(now);
+    const overdriveActive = inRun && engine.isOverdrive();
+
     const freeLoupeActive = shiftHeld || rightClickHeld || loupeToggled;
     const lensMode: LensMode = !inRun
       ? 'off'
@@ -303,13 +390,25 @@ function bootstrap(): void {
 
     renderer.setBorderStyle(engine.getActiveBorderOpacity(now), pulseActive);
     renderer.setLensMode(lensMode);
+    renderer.setOverdriveActive(overdriveActive);
+    renderer.setCryoActive(cryoActive);
+    cryoVignette.classList.toggle('active', cryoActive);
     btnLoupeToggle.classList.toggle('active', lensMode !== 'off');
 
-    // Start screen stats & active pills
+    // Start screen stats, nemesis callout, revenge button & active pills
     startSessionBest.textContent =
       engine.sessionStats.sessionHighScore.toLocaleString();
     startAlltimeBest.textContent =
       engine.allTimeStats.allTimeHighScore.toLocaleString();
+
+    const startNemesis = engine.getSessionNemesis(true);
+    if (startNemesis) {
+      startNemesisPill.classList.remove('hidden');
+      startNemesisText.textContent = `${startNemesis.entry.name.toUpperCase()} (${startNemesis.entry.totalPenaltyKm.toLocaleString()} km lost)`;
+    } else {
+      startNemesisPill.classList.add('hidden');
+    }
+    btnStartRevenge.classList.toggle('hidden', !engine.hasSessionMisses());
 
     regionButtons.forEach((btn) => {
       const r = btn.dataset.region as PlayableRegion;
@@ -323,7 +422,10 @@ function bootstrap(): void {
     if (!inRun) return;
 
     // Top-left HUD
-    hudRegionTag.textContent = engine.region.toUpperCase();
+    hudRegionTag.textContent =
+      engine.mode === 'border_hop'
+        ? `${engine.region.toUpperCase()} · HOP`
+        : engine.region.toUpperCase();
     const pIdx = engine.activePrompt?.promptIndexInWave ?? 1;
     const pTot = engine.activePrompt?.totalInWave ?? 8;
     hudWaveLabel.textContent =
@@ -360,7 +462,7 @@ function bootstrap(): void {
       });
     }
 
-    // Center Shot Clock
+    // Center Shot Clock (shows FROZEN in icy cyan during Cryo-Compass)
     if (engine.mode === 'zen') {
       hudTimer.textContent = 'UNTIMED';
       hudTimer.className = 'mono timer-readout';
@@ -369,19 +471,26 @@ function bootstrap(): void {
     } else {
       const rem = engine.remainingSeconds;
       const total = engine.currentWave?.shotClockSeconds || 12;
-      hudTimer.textContent = `${rem.toFixed(1)}s`;
+      hudTimer.textContent = cryoActive ? `❄ ${rem.toFixed(1)}s` : `${rem.toFixed(1)}s`;
       const ratio = Math.max(0, Math.min(1, rem / total));
       timerBar.style.width = `${(ratio * 100).toFixed(1)}%`;
 
-      const timerClass = rem <= 2.5 ? 'danger' : rem <= 4.5 ? 'warn' : '';
+      const timerClass = cryoActive
+        ? 'frozen'
+        : rem <= 2.5
+          ? 'danger'
+          : rem <= 4.5
+            ? 'warn'
+            : '';
       hudTimer.className = `mono timer-readout ${timerClass}`;
       timerBar.className = `timer-fill ${timerClass}`;
     }
 
-    // Top-Right Score, Multiplier, Session Best
+    // Top-Right Score, Multiplier, Overdrive, Session Best
     hudScore.textContent = engine.score.toLocaleString();
     hudMultiplier.textContent = `${engine.multiplier}×`;
     hudMultiplier.classList.toggle('hot', engine.multiplier >= 3);
+    hudOverdriveTag.classList.toggle('hidden', !overdriveActive);
     hudStreak.textContent = `${engine.streak} STREAK`;
 
     const liveBest = engine.getLiveSessionHighScore();
@@ -391,7 +500,7 @@ function bootstrap(): void {
       engine.liveSessionRecordBroken && engine.score > 0
     );
 
-    // Power-Up Dock
+    // Power-Up Dock [1-4] + Compass Ping [SPACE]
     const charges = engine.powerUps.charges;
     chargeCountText.textContent = `${charges}/${engine.powerUps.maxCharges}`;
     chargePips.forEach((pip, idx) => {
@@ -401,7 +510,7 @@ function bootstrap(): void {
       dot.classList.toggle(
         'lit',
         charges < engine.powerUps.maxCharges &&
-        idx < engine.powerUps.streakTowardCharge
+          idx < engine.powerUps.streakTowardCharge
       );
     });
 
@@ -412,15 +521,23 @@ function bootstrap(): void {
     btnSniperZoom.disabled = !canTrigger;
     btnShieldRepair.disabled =
       !canTrigger || engine.mode === 'zen' || engine.hpKm >= MAX_HP_KM;
+    btnCryoCompass.disabled = !canTrigger || engine.mode === 'zen';
 
     btnBorderPulse.classList.toggle('active-effect', pulseActive);
     btnSniperZoom.classList.toggle('active-effect', sniperActive);
+    btnCryoCompass.classList.toggle('active-effect', cryoActive);
+
+    btnCompassPing.disabled = !engine.canUseCompassPing();
+    pingCostLabel.textContent = engine.mode === 'zen' ? 'Free' : '-50 km';
 
     const borderRem = Math.max(0, engine.powerUps.borderPulseUntil - now);
     puBarBorder.style.width = `${((borderRem / BORDER_PULSE_DURATION_MS) * 100).toFixed(1)}%`;
 
     const sniperRem = Math.max(0, engine.powerUps.sniperZoomUntil - now);
     puBarSniper.style.width = `${((sniperRem / SNIPER_ZOOM_DURATION_MS) * 100).toFixed(1)}%`;
+
+    const cryoRem = Math.max(0, engine.powerUps.cryoCompassUntil - now);
+    puBarCryo.style.width = `${((cryoRem / CRYO_COMPASS_DURATION_MS) * 100).toFixed(1)}%`;
   }
 
   // ==================== UI EVENT LISTENERS ====================
@@ -440,30 +557,27 @@ function bootstrap(): void {
     });
   });
 
-  const startFreshRun = () => {
+  const startFreshRun = (revengeRun = false) => {
     resetLoupeState();
     renderer.clearRunVisuals();
-    engine.startGame();
+    engine.startGame({ revengeRun });
   };
 
-  btnStartRun.addEventListener('click', startFreshRun);
-  btnReplay.addEventListener('click', startFreshRun);
+  btnStartRun.addEventListener('click', () => startFreshRun(false));
+  btnReplay.addEventListener('click', () => startFreshRun(false));
+  btnStartRevenge.addEventListener('click', () => startFreshRun(true));
+  btnGoRevenge.addEventListener('click', () => startFreshRun(true));
 
-  btnChangeRegion.addEventListener('click', () => {
+  const goHome = () => {
     resetLoupeState();
     renderer.clearRunVisuals();
     renderer.fitRegion(engine.region, 0, true);
     updateCompassBadge(0);
     engine.returnToMenu();
-  });
+  };
 
-  btnMenu.addEventListener('click', () => {
-    resetLoupeState();
-    renderer.clearRunVisuals();
-    renderer.fitRegion(engine.region, 0, true);
-    updateCompassBadge(0);
-    engine.returnToMenu();
-  });
+  btnChangeRegion.addEventListener('click', goHome);
+  btnMenu.addEventListener('click', goHome);
 
   btnResetCam.addEventListener('click', () => renderer.resetCamera(true));
   btnZoomIn.addEventListener('click', () =>
@@ -490,8 +604,14 @@ function bootstrap(): void {
   btnShieldRepair.addEventListener('click', () =>
     engine.triggerPowerUp('shield_repair')
   );
+  btnCryoCompass.addEventListener('click', () =>
+    engine.triggerPowerUp('cryo_compass')
+  );
+  btnCompassPing.addEventListener('click', () => {
+    engine.triggerCompassPing(renderer.getCursorLonLat());
+  });
 
-  // Global Keyboard Shortcuts
+  // Global Keyboard Shortcuts (v2.0 Complete Spec + ADS Loupe)
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Shift') {
       if (!shiftHeld) {
@@ -504,12 +624,31 @@ function bootstrap(): void {
     if (e.repeat) return;
     const key = e.key.toLowerCase();
 
+    // Space / Enter on Start Screen or Game Over: Start Run / Replay
     if (
       (e.code === 'Space' || e.code === 'Enter') &&
       (engine.state === 'START_SCREEN' || engine.state === 'GAME_OVER')
     ) {
       e.preventDefault();
-      startFreshRun();
+      startFreshRun(false);
+      return;
+    }
+
+    // Space during ACTIVE_PROMPT: Trigger Compass Bearing Ping (-50 km HP sacrifice)
+    if (e.code === 'Space' && engine.state === 'ACTIVE_PROMPT') {
+      e.preventDefault();
+      engine.triggerCompassPing(renderer.getCursorLonLat());
+      return;
+    }
+
+    // R on Start Screen or Game Over: Launch Revenge Run (when sessionMissLog is non-empty)
+    if (
+      key === 'r' &&
+      (engine.state === 'START_SCREEN' || engine.state === 'GAME_OVER') &&
+      engine.hasSessionMisses()
+    ) {
+      e.preventDefault();
+      startFreshRun(true);
       return;
     }
 
@@ -519,16 +658,20 @@ function bootstrap(): void {
       engine.triggerPowerUp('sniper_zoom');
     } else if (key === '3') {
       engine.triggerPowerUp('shield_repair');
+    } else if (key === '4') {
+      engine.triggerPowerUp('cryo_compass');
     } else if (key === 'z') {
-      loupeToggled = !loupeToggled;
-      renderUI();
+      if (engine.state !== 'START_SCREEN' && engine.state !== 'GAME_OVER') {
+        loupeToggled = !loupeToggled;
+        renderUI();
+      }
     } else if (e.key === '+' || e.key === '=') {
       e.preventDefault();
       renderer.zoomBy(1.75);
     } else if (e.key === '-' || e.key === '_') {
       e.preventDefault();
       renderer.zoomBy(1 / 1.75);
-    } else if (key === 'r') {
+    } else if (key === 'c') {
       renderer.resetCamera(true);
     } else if (key === 'm') {
       sound.toggleMute();
@@ -563,11 +706,16 @@ function bootstrap(): void {
   // Keep power-up countdown bars smoothly animated even between ticks
   const syncOverlayLoop = () => {
     const now = performance.now();
-    if (engine.isBorderPulseActive(now) || engine.isSniperZoomActive(now)) {
+    if (
+      engine.isBorderPulseActive(now) ||
+      engine.isSniperZoomActive(now) ||
+      engine.isCryoCompassActive(now)
+    ) {
       renderUI();
     } else if (
       btnBorderPulse.classList.contains('active-effect') ||
-      btnSniperZoom.classList.contains('active-effect')
+      btnSniperZoom.classList.contains('active-effect') ||
+      btnCryoCompass.classList.contains('active-effect')
     ) {
       renderUI();
     }
@@ -580,10 +728,9 @@ function bootstrap(): void {
   // ==================== INITIALIZE WORLD ATLAS TOPOJSON ====================
   fetchWorldTopology()
     .then((topo) => {
-      const featuresById = renderer.loadTopology(topo);
-      engine.setFeatures(featuresById);
+      const { featuresById, neighborsById } = renderer.loadTopology(topo);
+      engine.setTopologyData(featuresById, neighborsById);
 
-      // Update live playable country counts on Start Screen chips
       const regions: PlayableRegion[] = [
         'Europe',
         'World',
@@ -610,4 +757,3 @@ function bootstrap(): void {
 }
 
 bootstrap();
-

@@ -1,34 +1,52 @@
-import type { AllTimeStats, RunSummary, SessionStats } from '../types';
+import type { AllTimeStats, NemesisEntry, RunSummary, SessionStats } from '../types';
 
 const SESSION_KEY = 'geoblitz_session_stats_v1';
 const ALLTIME_KEY = 'geoblitz_alltime_stats_v1';
 
-const DEFAULT_SESSION: SessionStats = {
-  sessionHighScore: 0,
-  sessionBestStreak: 0,
-  sessionHighestWave: 0,
-  gamesPlayedThisSession: 0,
-};
+function createDefaultSession(): SessionStats {
+  return {
+    sessionHighScore: 0,
+    sessionBestStreak: 0,
+    sessionHighestWave: 0,
+    gamesPlayedThisSession: 0,
+    sessionMissLog: {},
+  };
+}
 
-const DEFAULT_ALLTIME: AllTimeStats = {
-  allTimeHighScore: 0,
-  allTimeBestStreak: 0,
-  recentRuns: [],
-};
+function createDefaultAllTime(): AllTimeStats {
+  return {
+    allTimeHighScore: 0,
+    allTimeBestStreak: 0,
+    recentRuns: [],
+  };
+}
 
 export function loadSessionStats(): SessionStats {
   try {
     const raw = window.sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return { ...DEFAULT_SESSION };
+    if (!raw) return createDefaultSession();
     const parsed = JSON.parse(raw) as Partial<SessionStats>;
+    const missLog: Record<string, NemesisEntry> = {};
+    if (parsed.sessionMissLog && typeof parsed.sessionMissLog === 'object') {
+      for (const [iso, val] of Object.entries(parsed.sessionMissLog)) {
+        if (val && typeof val.name === 'string') {
+          missLog[iso] = {
+            name: val.name,
+            misses: Number(val.misses) || 0,
+            totalPenaltyKm: Number(val.totalPenaltyKm) || 0,
+          };
+        }
+      }
+    }
     return {
       sessionHighScore: Number(parsed.sessionHighScore) || 0,
       sessionBestStreak: Number(parsed.sessionBestStreak) || 0,
       sessionHighestWave: Number(parsed.sessionHighestWave) || 0,
       gamesPlayedThisSession: Number(parsed.gamesPlayedThisSession) || 0,
+      sessionMissLog: missLog,
     };
   } catch {
-    return { ...DEFAULT_SESSION };
+    return createDefaultSession();
   }
 }
 
@@ -40,10 +58,45 @@ export function saveSessionStats(stats: SessionStats): void {
   }
 }
 
+export function recordSessionMiss(
+  isoNumeric: string,
+  name: string,
+  penaltyKm: number
+): SessionStats {
+  const stats = loadSessionStats();
+  const prev = stats.sessionMissLog[isoNumeric];
+  stats.sessionMissLog[isoNumeric] = {
+    name,
+    misses: (prev?.misses ?? 0) + 1,
+    totalPenaltyKm: (prev?.totalPenaltyKm ?? 0) + Math.max(0, Math.round(penaltyKm)),
+  };
+  saveSessionStats(stats);
+  return stats;
+}
+
+export function getSessionNemesis(
+  stats: SessionStats,
+  allowedIds?: ReadonlySet<string>
+): { isoNumeric: string; entry: NemesisEntry } | null {
+  let best: { isoNumeric: string; entry: NemesisEntry } | null = null;
+  for (const [isoNumeric, entry] of Object.entries(stats.sessionMissLog)) {
+    if (allowedIds && !allowedIds.has(isoNumeric)) continue;
+    if (
+      !best ||
+      entry.totalPenaltyKm > best.entry.totalPenaltyKm ||
+      (entry.totalPenaltyKm === best.entry.totalPenaltyKm &&
+        entry.misses > best.entry.misses)
+    ) {
+      best = { isoNumeric, entry };
+    }
+  }
+  return best;
+}
+
 export function loadAllTimeStats(): AllTimeStats {
   try {
     const raw = window.localStorage.getItem(ALLTIME_KEY);
-    if (!raw) return { ...DEFAULT_ALLTIME, recentRuns: [] };
+    if (!raw) return createDefaultAllTime();
     const parsed = JSON.parse(raw) as Partial<AllTimeStats>;
     return {
       allTimeHighScore: Number(parsed.allTimeHighScore) || 0,
@@ -51,7 +104,7 @@ export function loadAllTimeStats(): AllTimeStats {
       recentRuns: Array.isArray(parsed.recentRuns) ? parsed.recentRuns.slice(0, 5) : [],
     };
   } catch {
-    return { ...DEFAULT_ALLTIME, recentRuns: [] };
+    return createDefaultAllTime();
   }
 }
 
@@ -80,6 +133,7 @@ export function recordCompletedRun(run: RunSummary): {
     sessionBestStreak: Math.max(prevSession.sessionBestStreak, run.bestStreak),
     sessionHighestWave: Math.max(prevSession.sessionHighestWave, run.wave),
     gamesPlayedThisSession: prevSession.gamesPlayedThisSession + 1,
+    sessionMissLog: prevSession.sessionMissLog,
   };
   saveSessionStats(session);
 
@@ -93,4 +147,3 @@ export function recordCompletedRun(run: RunSummary): {
 
   return { session, allTime, isNewSessionRecord, isNewAllTimeRecord };
 }
-

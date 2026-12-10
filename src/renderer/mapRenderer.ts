@@ -1,4 +1,4 @@
-import { geoGraticule10, geoNaturalEarth1, geoPath } from 'd3-geo';
+import { geoGraticule10, geoInterpolate, geoNaturalEarth1, geoPath } from 'd3-geo';
 import type { GeoProjection } from 'd3-geo';
 import { select } from 'd3-selection';
 import { zoom, zoomIdentity } from 'd3-zoom';
@@ -12,7 +12,14 @@ import {
   buildGreatCircleCoords,
   getMicrostateAnchor,
 } from '../engine/geoMath';
-import type { CountryFeature, CountryMeta, HitResult, PlayableRegion } from '../types';
+import type {
+  CompassPingData,
+  CountryFeature,
+  CountryMeta,
+  HitResult,
+  PlayableRegion,
+  RunMissRecord,
+} from '../types';
 
 export type LensMode = 'off' | 'loupe' | 'xray';
 
@@ -184,16 +191,25 @@ export class MapRenderer {
   private bordersVisible = true;
   private borderOpacity = 0.2;
   private borderPulseActive = false;
+  private overdriveActive = false;
+  private cryoActive = false;
+  private fusionEnabled = false;
+  private activeAntipodeCoords: [number, number] | null = null;
 
   // Cached SVG group references
+  private oceanRectEl!: SVGRectElement;
   private viewportGroup!: SVGGElement;
   private graticuleLayer!: SVGGElement;
+  private antipodeRefLinesGroup: SVGGElement | null = null;
   private landBaseLayer!: SVGGElement;
+  private coastPathEl: SVGPathElement | null = null;
   private countriesLayer!: SVGGElement;
   private microstateMarkersLayer!: SVGGElement;
   private microstateLayer!: SVGGElement;
   private bordersLayer!: SVGGElement;
+  private fusionBorderPathEl: SVGPathElement | null = null;
   private fxLayer!: SVGGElement;
+  private antipodeBeaconGroup!: SVGGElement;
 
   // Lens / Optic layer references
   private sniperLayer!: SVGGElement;
@@ -268,6 +284,12 @@ export class MapRenderer {
         <stop offset="100%" stop-color="#091522" />
       </radialGradient>
 
+      <radialGradient id="ocean-gradient-cryo" cx="50%" cy="48%" r="72%" fx="50%" fy="45%">
+        <stop offset="0%" stop-color="#0E3A4D" />
+        <stop offset="62%" stop-color="#092838" />
+        <stop offset="100%" stop-color="#051621" />
+      </radialGradient>
+
       <filter id="land-relief-shadow" x="-15%" y="-15%" width="130%" height="130%">
         <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#040A10" flood-opacity="0.65" />
       </filter>
@@ -299,6 +321,7 @@ export class MapRenderer {
     oceanRect.setAttribute('height', '100%');
     oceanRect.setAttribute('fill', 'url(#ocean-gradient)');
     oceanLayer.appendChild(oceanRect);
+    this.oceanRectEl = oceanRect;
     this.svgEl.appendChild(oceanLayer);
 
     // Zoomable map container
@@ -341,6 +364,11 @@ export class MapRenderer {
     this.fxLayer = document.createElementNS(ns, 'g');
     this.fxLayer.id = 'layer-fx';
     this.viewportGroup.appendChild(this.fxLayer);
+
+    this.antipodeBeaconGroup = document.createElementNS(ns, 'g');
+    this.antipodeBeaconGroup.id = 'antipode-beacon-group';
+    this.antipodeBeaconGroup.setAttribute('pointer-events', 'none');
+    this.viewportGroup.appendChild(this.antipodeBeaconGroup);
 
     // 9. #layer-sniper-lens (screen space, clipped to cursor circle — serves both 3.5x Loupe & 5.0x X-Ray)
     this.sniperLayer = document.createElementNS(ns, 'g');
@@ -396,7 +424,10 @@ export class MapRenderer {
 
   public loadTopology(
     topo: Topology<{ countries: GeometryCollection }>
-  ): Map<string, CountryFeature> {
+  ): {
+    featuresById: Map<string, CountryFeature>;
+    neighborsById: Map<string, Set<string>>;
+  } {
     this.topology = topo;
 
     const nonAntarcticaGeoms = topo.objects.countries.geometries.filter(
@@ -454,8 +485,46 @@ export class MapRenderer {
       }
     }
 
+    // Build real-time land-border adjacency graph via topojson.neighbors (strictly filtered to COUNTRIES_DATA)
+    const rawGeoms = topo.objects.countries.geometries;
+    const rawNeighbors = topojson.neighbors(rawGeoms as never);
+    const neighborsById = new Map<string, Set<string>>();
+
+    for (let i = 0; i < rawGeoms.length; i++) {
+      const idA = String(rawGeoms[i].id ?? '').padStart(3, '0');
+      if (!COUNTRIES_DATA[idA] || !this.featuresById.has(idA)) continue;
+      if (!neighborsById.has(idA)) neighborsById.set(idA, new Set());
+
+      for (const j of rawNeighbors[i]) {
+        const idB = String(rawGeoms[j]?.id ?? '').padStart(3, '0');
+        if (idB === idA || !COUNTRIES_DATA[idB] || !this.featuresById.has(idB)) continue;
+        neighborsById.get(idA)!.add(idB);
+        if (!neighborsById.has(idB)) neighborsById.set(idB, new Set());
+        neighborsById.get(idB)!.add(idA);
+      }
+    }
+
     this.fitRegion(this.currentRegion, 0, true);
-    return this.featuresById;
+    return { featuresById: this.featuresById, neighborsById };
+  }
+
+  public getCursorLonLat(): [number, number] {
+    const t = this.currentTransform;
+    const sx =
+      this.cursorScreenPos[0] >= 0 ? this.cursorScreenPos[0] : this.width / 2;
+    const sy =
+      this.cursorScreenPos[1] >= 0 ? this.cursorScreenPos[1] : this.height / 2;
+    const mapPt: [number, number] = [(sx - t.x) / t.k, (sy - t.y) / t.k];
+    const inv = this.projection.invert?.(mapPt);
+    if (inv && Number.isFinite(inv[0]) && Number.isFinite(inv[1])) {
+      return [inv[0], inv[1]];
+    }
+    const centerMapPt: [number, number] = [
+      (this.width / 2 - t.x) / t.k,
+      (this.height / 2 - t.y) / t.k,
+    ];
+    const fallback = this.projection.invert?.(centerMapPt);
+    return fallback && Number.isFinite(fallback[0]) ? [fallback[0], fallback[1]] : [0, 20];
   }
 
   public getProjection(): GeoProjection {
@@ -512,6 +581,9 @@ export class MapRenderer {
     this.applyZoomTransform();
     this.syncClaimedColors(this.claimedIds);
     this.syncLensVisualMode();
+    this.setOverdriveActive(this.overdriveActive);
+    this.updateTerritoryFusionBorders(this.fusionEnabled, this.claimedIds);
+    this.setAntipodeBeacon(this.activeAntipodeCoords);
   }
 
   private cancelZoomAnimation(): void {
@@ -591,7 +663,7 @@ export class MapRenderer {
   private renderBaseMap(): void {
     const ns = 'http://www.w3.org/2000/svg';
 
-    // 1. Graticules
+    // 1. Graticules + Antipode Equator/Prime Meridian reference lines
     this.graticuleLayer.innerHTML = '';
     const gratPath = document.createElementNS(ns, 'path');
     gratPath.setAttribute('d', this.pathGen(geoGraticule10()) ?? '');
@@ -600,6 +672,30 @@ export class MapRenderer {
     gratPath.setAttribute('stroke-width', '0.75');
     gratPath.setAttribute('class', 'graticule-path');
     this.graticuleLayer.appendChild(gratPath);
+
+    const refGroup = document.createElementNS(ns, 'g');
+    refGroup.id = 'antipode-reference-lines';
+    refGroup.style.display = this.activeAntipodeCoords ? 'block' : 'none';
+    const eqCoords: [number, number][] = [];
+    for (let lon = -180; lon <= 180; lon += 6) eqCoords.push([lon, 0]);
+    const pmCoords: [number, number][] = [];
+    for (let lat = -84; lat <= 84; lat += 4) pmCoords.push([0, lat]);
+
+    for (const coords of [eqCoords, pmCoords]) {
+      const refPath = document.createElementNS(ns, 'path');
+      refPath.setAttribute(
+        'd',
+        this.pathGen({ type: 'LineString', coordinates: coords }) ?? ''
+      );
+      refPath.setAttribute('fill', 'none');
+      refPath.setAttribute('stroke', 'rgba(246, 224, 94, 0.45)');
+      refPath.setAttribute('stroke-width', '1.1');
+      refPath.setAttribute('stroke-dasharray', '5 5');
+      refPath.setAttribute('class', 'antipode-ref-line');
+      refGroup.appendChild(refPath);
+    }
+    this.graticuleLayer.appendChild(refGroup);
+    this.antipodeRefLinesGroup = refGroup;
 
     // 2. Unified landmass relief base + coastal rim highlight
     this.landBaseLayer.innerHTML = '';
@@ -619,6 +715,7 @@ export class MapRenderer {
       coastPath.setAttribute('stroke-linejoin', 'round');
       coastPath.setAttribute('class', 'coast-rim-path');
       this.landBaseLayer.appendChild(coastPath);
+      this.coastPathEl = coastPath;
     }
 
     // 3. Individual interactive countries
@@ -637,7 +734,7 @@ export class MapRenderer {
       this.countryPathMap.set(feat.id, p);
     }
 
-    // 4. Internal political borders
+    // 4. Internal political borders + Border-Hop territory fusion borders (#F6AD55)
     this.bordersLayer.innerHTML = '';
     if (this.internalBorderMesh) {
       const borderPath = document.createElementNS(ns, 'path');
@@ -651,6 +748,17 @@ export class MapRenderer {
       this.bordersLayer.appendChild(borderPath);
       this.borderPathEl = borderPath;
     }
+
+    const fusionPath = document.createElementNS(ns, 'path');
+    fusionPath.id = 'territory-fusion-borders';
+    fusionPath.setAttribute('fill', 'none');
+    fusionPath.setAttribute('stroke', '#F6AD55');
+    fusionPath.setAttribute('stroke-width', '1.5');
+    fusionPath.setAttribute('stroke-linejoin', 'round');
+    fusionPath.setAttribute('stroke-linecap', 'round');
+    fusionPath.setAttribute('pointer-events', 'none');
+    this.bordersLayer.appendChild(fusionPath);
+    this.fusionBorderPathEl = fusionPath;
 
     // 5. Microstate visual anchor rings + invisible 14px circular hit-assist buffers
     this.microstateMarkersLayer.innerHTML = '';
@@ -846,11 +954,18 @@ export class MapRenderer {
     const invK = 1 / t.k;
     const grat = this.graticuleLayer.querySelector('.graticule-path');
     if (grat) grat.setAttribute('stroke-width', (0.75 * invK).toFixed(3));
+    this.graticuleLayer.querySelectorAll('.antipode-ref-line').forEach((line) => {
+      line.setAttribute('stroke-width', (1.1 * invK).toFixed(3));
+      line.setAttribute('stroke-dasharray', `${(5 * invK).toFixed(2)} ${(5 * invK).toFixed(2)}`);
+    });
     const coast = this.landBaseLayer.querySelector('.coast-rim-path');
-    if (coast) coast.setAttribute('stroke-width', (1.2 * invK).toFixed(3));
+    if (coast) coast.setAttribute('stroke-width', ((this.overdriveActive ? 1.8 : 1.2) * invK).toFixed(3));
     if (this.borderPathEl) {
       const baseW = this.borderPulseActive ? 1.25 : 0.8;
       this.borderPathEl.setAttribute('stroke-width', (baseW * invK).toFixed(3));
+    }
+    if (this.fusionBorderPathEl) {
+      this.fusionBorderPathEl.setAttribute('stroke-width', (1.5 * invK).toFixed(3));
     }
 
     // Scale invisible hit-assist circles to maintain 14px screen radius
@@ -1052,10 +1167,339 @@ export class MapRenderer {
     });
   }
 
+  public setOverdriveActive(active: boolean): void {
+    this.overdriveActive = active;
+    if (this.coastPathEl) {
+      this.coastPathEl.classList.toggle('overdrive-rim', active);
+      const invK = 1 / this.currentTransform.k;
+      this.coastPathEl.setAttribute(
+        'stroke-width',
+        ((active ? 1.8 : 1.2) * invK).toFixed(3)
+      );
+    }
+  }
+
+  public setCryoActive(active: boolean): void {
+    if (this.cryoActive === active) return;
+    this.cryoActive = active;
+    this.oceanRectEl.setAttribute(
+      'fill',
+      active ? 'url(#ocean-gradient-cryo)' : 'url(#ocean-gradient)'
+    );
+  }
+
+  public updateTerritoryFusionBorders(
+    enabled: boolean,
+    claimedIds: ReadonlyMap<string, number>
+  ): void {
+    this.fusionEnabled = enabled;
+    if (!this.fusionBorderPathEl) return;
+    if (!enabled || !this.topology || claimedIds.size < 2) {
+      this.fusionBorderPathEl.setAttribute('d', '');
+      return;
+    }
+
+    const fusionMesh = topojson.mesh(
+      this.topology,
+      this.topology.objects.countries,
+      (a, b) => {
+        if (a === b) return false;
+        const idA = String(a.id ?? '').padStart(3, '0');
+        const idB = String(b.id ?? '').padStart(3, '0');
+        return idA !== idB && claimedIds.has(idA) && claimedIds.has(idB);
+      }
+    );
+    this.fusionBorderPathEl.setAttribute('d', this.pathGen(fusionMesh) ?? '');
+    this.fusionBorderPathEl.setAttribute(
+      'stroke-width',
+      (1.5 / this.currentTransform.k).toFixed(3)
+    );
+  }
+
+  public setAntipodeBeacon(antipodeCoords: [number, number] | null): void {
+    this.activeAntipodeCoords = antipodeCoords;
+    if (this.antipodeRefLinesGroup) {
+      this.antipodeRefLinesGroup.style.display = antipodeCoords ? 'block' : 'none';
+    }
+    this.antipodeBeaconGroup.innerHTML = '';
+    if (!antipodeCoords) return;
+
+    const xy = this.projection(antipodeCoords);
+    if (!xy || !Number.isFinite(xy[0]) || !Number.isFinite(xy[1])) return;
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const invK = 1 / this.currentTransform.k;
+    const x = xy[0].toFixed(2);
+    const y = xy[1].toFixed(2);
+
+    const pulseOuter = document.createElementNS(ns, 'circle');
+    pulseOuter.setAttribute('cx', x);
+    pulseOuter.setAttribute('cy', y);
+    pulseOuter.setAttribute('r', (14 * invK).toFixed(2));
+    pulseOuter.setAttribute('fill', 'rgba(56, 189, 248, 0.16)');
+    pulseOuter.setAttribute('stroke', '#38BDF8');
+    pulseOuter.setAttribute('stroke-width', (1.6 * invK).toFixed(2));
+    pulseOuter.setAttribute('class', 'antipode-pulse-ring');
+    this.antipodeBeaconGroup.appendChild(pulseOuter);
+
+    const core = document.createElementNS(ns, 'circle');
+    core.setAttribute('cx', x);
+    core.setAttribute('cy', y);
+    core.setAttribute('r', (4.5 * invK).toFixed(2));
+    core.setAttribute('fill', '#38BDF8');
+    core.setAttribute('stroke', '#091522');
+    core.setAttribute('stroke-width', (1.2 * invK).toFixed(2));
+    core.setAttribute('filter', 'url(#sonar-glow)');
+    this.antipodeBeaconGroup.appendChild(core);
+
+    const tag = document.createElementNS(ns, 'text');
+    tag.setAttribute('x', x);
+    tag.setAttribute('y', (xy[1] - 18 * invK).toFixed(2));
+    tag.setAttribute('text-anchor', 'middle');
+    tag.setAttribute('fill', '#38BDF8');
+    tag.setAttribute('font-family', 'JetBrains Mono, monospace');
+    tag.setAttribute('font-size', (10 * invK).toFixed(2));
+    tag.setAttribute('font-weight', '700');
+    tag.setAttribute('paint-order', 'stroke');
+    tag.setAttribute('stroke', 'rgba(9, 21, 34, 0.92)');
+    tag.setAttribute('stroke-width', (2.8 * invK).toFixed(2));
+    tag.textContent = 'ANTIPODE';
+    this.antipodeBeaconGroup.appendChild(tag);
+  }
+
+  public showCompassPing(ping: CompassPingData): void {
+    const originXy = this.projection(ping.originLonLat);
+    if (!originXy || !Number.isFinite(originXy[0]) || !Number.isFinite(originXy[1])) {
+      return;
+    }
+
+    // Compute exact on-screen great-circle heading (accounts for curved projection & Wave 4+ rotation!)
+    const stepLonLat = geoInterpolate(ping.originLonLat, ping.targetLonLat)(0.04);
+    const stepXy = this.projection(stepLonLat);
+    let screenAngleDeg = ping.bearingDeg - 90;
+    if (stepXy && Number.isFinite(stepXy[0]) && Number.isFinite(stepXy[1])) {
+      screenAngleDeg =
+        (Math.atan2(stepXy[1] - originXy[1], stepXy[0] - originXy[0]) * 180) / Math.PI;
+    }
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const invK = 1 / this.currentTransform.k;
+    const g = document.createElementNS(ns, 'g');
+    g.setAttribute('pointer-events', 'none');
+
+    // Origin rangefinder ring
+    const ring = document.createElementNS(ns, 'circle');
+    ring.setAttribute('cx', originXy[0].toFixed(2));
+    ring.setAttribute('cy', originXy[1].toFixed(2));
+    ring.setAttribute('r', (6 * invK).toFixed(2));
+    ring.setAttribute('fill', 'rgba(56, 189, 248, 0.16)');
+    ring.setAttribute('stroke', '#38BDF8');
+    ring.setAttribute('stroke-width', (1.5 * invK).toFixed(2));
+    g.appendChild(ring);
+
+    // Directional vector chevron pointing along screenAngleDeg
+    const chevronGroup = document.createElementNS(ns, 'g');
+    chevronGroup.setAttribute(
+      'transform',
+      `translate(${originXy[0].toFixed(2)}, ${originXy[1].toFixed(2)}) rotate(${screenAngleDeg.toFixed(1)}) scale(${invK.toFixed(4)})`
+    );
+    chevronGroup.innerHTML = `
+      <line x1="6" y1="0" x2="28" y2="0" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" />
+      <path d="M 21 -7 L 31 0 L 21 7" fill="none" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M 14 -5 L 22 0 L 14 5" fill="none" stroke="rgba(125, 211, 252, 0.7)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    `;
+    g.appendChild(chevronGroup);
+
+    // Heading + distance band telemetry label
+    const lbl = document.createElementNS(ns, 'text');
+    lbl.setAttribute('x', originXy[0].toFixed(2));
+    lbl.setAttribute('y', (originXy[1] - 18 * invK).toFixed(2));
+    lbl.setAttribute('text-anchor', 'middle');
+    lbl.setAttribute('fill', '#7DD3FC');
+    lbl.setAttribute('font-family', 'JetBrains Mono, monospace');
+    lbl.setAttribute('font-size', (11.5 * invK).toFixed(2));
+    lbl.setAttribute('font-weight', '700');
+    lbl.setAttribute('paint-order', 'stroke');
+    lbl.setAttribute('stroke', 'rgba(9, 21, 34, 0.94)');
+    lbl.setAttribute('stroke-width', (3.2 * invK).toFixed(2));
+    lbl.textContent = `${String(ping.bearingDeg).padStart(3, '0')}° ${ping.cardinal} • ${ping.distanceBand}`;
+    g.appendChild(lbl);
+
+    this.fxLayer.appendChild(g);
+
+    const start = performance.now();
+    const duration = 2000;
+    const anim = (now: number) => {
+      const p = Math.min(1, (now - start) / duration);
+      const opacity = p > 0.72 ? (1 - p) / 0.28 : 1;
+      g.setAttribute('opacity', opacity.toFixed(2));
+      if (p < 1) requestAnimationFrame(anim);
+      else g.remove();
+    };
+    requestAnimationFrame(anim);
+  }
+
+  public markAnchorCapital(country: CountryMeta): void {
+    if (this.revealedCapitals.has(country.isoNumeric)) return;
+    this.revealedCapitals.add(country.isoNumeric);
+    const capXy = this.projection(country.capitalCoords);
+    if (!capXy || !Number.isFinite(capXy[0]) || !Number.isFinite(capXy[1])) return;
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const invK = 1 / this.currentTransform.k;
+    const g = document.createElementNS(ns, 'g');
+    g.setAttribute('class', 'capital-pinpoint');
+    g.setAttribute('pointer-events', 'none');
+
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', capXy[0].toFixed(2));
+    dot.setAttribute('cy', capXy[1].toFixed(2));
+    dot.setAttribute('r', (3.4 * invK).toFixed(2));
+    dot.setAttribute('fill', '#F6AD55');
+    dot.setAttribute('stroke', '#091522');
+    dot.setAttribute('stroke-width', (1 * invK).toFixed(2));
+    g.appendChild(dot);
+
+    const lbl = document.createElementNS(ns, 'text');
+    lbl.setAttribute('x', (capXy[0] + 5 * invK).toFixed(2));
+    lbl.setAttribute('y', (capXy[1] + 2.8 * invK).toFixed(2));
+    lbl.setAttribute('fill', '#FBD38D');
+    lbl.setAttribute('font-family', 'Inter, system-ui, sans-serif');
+    lbl.setAttribute('font-size', (9.5 * invK).toFixed(2));
+    lbl.setAttribute('font-weight', '700');
+    lbl.setAttribute('paint-order', 'stroke');
+    lbl.setAttribute('stroke', 'rgba(9, 21, 34, 0.9)');
+    lbl.setAttribute('stroke-width', (2.6 * invK).toFixed(2));
+    lbl.textContent = `${country.name} ★`;
+    g.appendChild(lbl);
+
+    this.fxLayer.appendChild(g);
+  }
+
+  public renderDebriefMiniMap(
+    targetSvg: SVGSVGElement,
+    region: PlayableRegion,
+    claimedIds: Map<string, number>,
+    runMisses: RunMissRecord[]
+  ): void {
+    const ns = 'http://www.w3.org/2000/svg';
+    const w = 460;
+    const h = 164;
+    targetSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    targetSvg.innerHTML = '';
+
+    const framing = REGION_FRAMING[region];
+    const boundsFeature = makeBoundingBoxFeature(framing.bbox);
+    const miniProj = geoNaturalEarth1()
+      .rotate([framing.rotateLon, 0, 0])
+      .fitExtent(
+        [
+          [10, 8],
+          [w - 10, h - 8],
+        ],
+        boundsFeature
+      );
+    const miniPath = geoPath(miniProj);
+
+    // Ocean backdrop
+    const bg = document.createElementNS(ns, 'rect');
+    bg.setAttribute('width', String(w));
+    bg.setAttribute('height', String(h));
+    bg.setAttribute('fill', '#0B1D2E');
+    targetSvg.appendChild(bg);
+
+    // Subtle graticules
+    const grat = document.createElementNS(ns, 'path');
+    grat.setAttribute('d', miniPath(geoGraticule10()) ?? '');
+    grat.setAttribute('fill', 'none');
+    grat.setAttribute('stroke', 'rgba(148, 197, 235, 0.1)');
+    grat.setAttribute('stroke-width', '0.5');
+    targetSvg.appendChild(grat);
+
+    // Landmass silhouette
+    if (this.landGeometry) {
+      const land = document.createElementNS(ns, 'path');
+      land.setAttribute('d', miniPath(this.landGeometry) ?? '');
+      land.setAttribute('fill', '#1E2F3E');
+      targetSvg.appendChild(land);
+    }
+
+    // Claimed countries in emerald-sage
+    claimedIds.forEach((_idx, iso) => {
+      const feat = this.featuresById.get(iso);
+      if (!feat) return;
+      const d = miniPath(feat);
+      if (!d) return;
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      p.setAttribute('fill', '#38B2AC');
+      p.setAttribute('fill-opacity', '0.78');
+      targetSvg.appendChild(p);
+    });
+
+    // Coastline rim
+    if (this.coastlineMesh) {
+      const coast = document.createElementNS(ns, 'path');
+      coast.setAttribute('d', miniPath(this.coastlineMesh) ?? '');
+      coast.setAttribute('fill', 'none');
+      coast.setAttribute('stroke', '#5B8FB9');
+      coast.setAttribute('stroke-width', '0.7');
+      targetSvg.appendChild(coast);
+    }
+
+    // Every red geodesic miss arc from the completed run
+    for (const miss of runMisses) {
+      const arcCoords = buildGreatCircleCoords(
+        miss.clickLonLat,
+        miss.nearestBorderPoint,
+        24
+      );
+      const arcD = miniPath({ type: 'LineString', coordinates: arcCoords });
+      if (arcD) {
+        const arc = document.createElementNS(ns, 'path');
+        arc.setAttribute('d', arcD);
+        arc.setAttribute('fill', 'none');
+        arc.setAttribute('stroke', '#FF5A5F');
+        arc.setAttribute('stroke-width', '1.35');
+        arc.setAttribute('stroke-dasharray', '3 2.5');
+        arc.setAttribute('stroke-opacity', '0.9');
+        targetSvg.appendChild(arc);
+      }
+
+      const oXy = miniProj(miss.clickLonLat);
+      if (oXy) {
+        const oDot = document.createElementNS(ns, 'circle');
+        oDot.setAttribute('cx', oXy[0].toFixed(1));
+        oDot.setAttribute('cy', oXy[1].toFixed(1));
+        oDot.setAttribute('r', '2.2');
+        oDot.setAttribute('fill', '#FF5A5F');
+        targetSvg.appendChild(oDot);
+      }
+
+      const tXy = miniProj(miss.nearestBorderPoint);
+      if (tXy) {
+        const tDot = document.createElementNS(ns, 'circle');
+        tDot.setAttribute('cx', tXy[0].toFixed(1));
+        tDot.setAttribute('cy', tXy[1].toFixed(1));
+        tDot.setAttribute('r', '2.5');
+        tDot.setAttribute('fill', '#F6E05E');
+        targetSvg.appendChild(tDot);
+      }
+    }
+  }
+
   public clearRunVisuals(): void {
     this.fxLayer.innerHTML = '';
+    this.antipodeBeaconGroup.innerHTML = '';
+    this.activeAntipodeCoords = null;
+    if (this.antipodeRefLinesGroup) {
+      this.antipodeRefLinesGroup.style.display = 'none';
+    }
     this.revealedCapitals.clear();
+    this.setOverdriveActive(false);
+    this.setCryoActive(false);
     this.syncClaimedColors(new Map());
+    this.updateTerritoryFusionBorders(false, new Map());
   }
 
   public showBorderPulseSonar(): void {
@@ -1131,14 +1575,20 @@ export class MapRenderer {
 
     const clickXy = this.projection(result.clickLonLat);
     if (clickXy) {
-      const label = result.isBullseye
-        ? `+${result.pointsEarned} BULLSEYE!`
-        : `+${result.pointsEarned}`;
-      this.spawnFloatingText(
-        clickXy,
-        label,
-        result.isBullseye ? '#F6E05E' : '#68D391'
-      );
+      const tags: string[] = [];
+      if (result.isBullseye) tags.push('BULLSEYE!');
+      if (result.isLandlockedBridge) tags.push('BRIDGE +75');
+      if (result.isOverdrive) tags.push('OVERDRIVE +25km');
+      const label =
+        tags.length > 0
+          ? `+${result.pointsEarned} ${tags[0]}`
+          : `+${result.pointsEarned}`;
+      const color = result.isBullseye || result.isOverdrive
+        ? '#F6E05E'
+        : result.isLandlockedBridge
+          ? '#F6AD55'
+          : '#68D391';
+      this.spawnFloatingText(clickXy, label, color);
 
       const ring = document.createElementNS(ns, 'circle');
       ring.setAttribute('cx', clickXy[0].toFixed(2));

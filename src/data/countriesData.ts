@@ -999,6 +999,21 @@ const RAW_COUNTRIES: RawCountryTuple[] = [
   ]],
 ];
 
+/** Complete set of 44 sovereign landlocked nations (3-digit ISO numeric codes) */
+export const LANDLOCKED_ISO_CODES: ReadonlySet<string> = new Set([
+  // Europe (14)
+  '020', '040', '112', '203', '348', '438', '442',
+  '498', '807', '674', '688', '703', '756', '336',
+  // Asia (12)
+  '004', '051', '031', '064', '398', '417',
+  '418', '496', '524', '762', '795', '860',
+  // Americas (2)
+  '068', '600',
+  // Africa (16)
+  '072', '854', '108', '140', '148', '748', '231', '426',
+  '454', '466', '562', '646', '728', '800', '894', '716',
+]);
+
 export const COUNTRIES_DATA: Record<string, CountryMeta> = Object.fromEntries(
   RAW_COUNTRIES.map(
     ([isoNumeric, name, region, tier, isMicrostate, capital, lon, lat, nerdClues]) => [
@@ -1009,6 +1024,7 @@ export const COUNTRIES_DATA: Record<string, CountryMeta> = Object.fromEntries(
         region,
         tier,
         isMicrostate,
+        isLandlocked: LANDLOCKED_ISO_CODES.has(isoNumeric),
         capital,
         capitalCoords: [lon, lat],
         nerdClues,

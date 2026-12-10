@@ -1,6 +1,10 @@
+import { geoCentroid } from 'd3-geo';
+import type { GeoProjection } from 'd3-geo';
+import { COUNTRIES_DATA, getRegionCountries } from '../data/countriesData';
 import type {
   ActivePrompt,
   AllTimeStats,
+  CompassPingData,
   CountryFeature,
   CountryMeta,
   GameMode,
@@ -9,31 +13,52 @@ import type {
   PlayableRegion,
   PowerUpState,
   PowerUpType,
+  PromptType,
+  RunMissRecord,
   SessionStats,
   WaveConfig,
 } from '../types';
-import type { GeoProjection } from 'd3-geo';
-import { COUNTRIES_DATA, getRegionCountries } from '../data/countriesData';
-import { evaluateTargetClick } from './geoMath';
+import {
+  bearingToCardinal,
+  computeAntipode,
+  computeForwardAzimuth,
+  evaluateTargetClick,
+  formatCoordinateDrop,
+  formatDistanceBand,
+  geodesicDistanceKm,
+} from './geoMath';
 import { SoundFX } from './sound';
-import { loadAllTimeStats, loadSessionStats, recordCompletedRun } from './storage';
+import {
+  getSessionNemesis,
+  loadAllTimeStats,
+  loadSessionStats,
+  recordCompletedRun,
+  recordSessionMiss,
+} from './storage';
 
 export const MAX_HP_KM = 1000;
 export const WAVE_CLEAR_HEAL_KM = 150;
 export const TIMEOUT_PENALTY_KM = 200;
 export const SHIELD_REPAIR_KM = 250;
+export const OVERDRIVE_HEAL_KM = 25;
+export const OVERDRIVE_BONUS_PTS = 50;
+export const LANDLOCKED_BRIDGE_BONUS_PTS = 75;
+export const COMPASS_PING_HP_COST = 50;
+export const COMPASS_PING_MIN_HP = 75; // Disabled if currentHP <= 75 km
 export const HITS_PER_POWERUP = 5;
 export const MAX_POWERUP_CHARGES = 3;
 export const BORDER_PULSE_DURATION_MS = 2500;
 export const SNIPER_ZOOM_DURATION_MS = 6000;
+export const CRYO_COMPASS_DURATION_MS = 5000;
 
 export interface EngineCallbacks {
   onStateChange: () => void;
-  onWaveStart: (wave: WaveConfig) => void;
+  onWaveStart: (wave: WaveConfig, anchorCountry?: CountryMeta) => void;
   onPromptChange: (prompt: ActivePrompt) => void;
   onHitResult: (result: HitResult) => void;
   onTimeout: (country: CountryMeta, hpLoss: number) => void;
   onPowerUpTriggered: (type: PowerUpType) => void;
+  onCompassPing: (ping: CompassPingData) => void;
   onGameOver: (info: {
     score: number;
     wave: number;
@@ -42,6 +67,8 @@ export interface EngineCallbacks {
     attempts: number;
     isNewSessionRecord: boolean;
     isNewAllTimeRecord: boolean;
+    claimedIds: Map<string, number>;
+    runMisses: RunMissRecord[];
   }) => void;
 }
 
@@ -54,10 +81,17 @@ function shuffle<T>(arr: T[]): T[] {
   return copy;
 }
 
+export function formatModeLabel(mode: GameMode): string {
+  if (mode === 'border_hop') return 'Border-Hop';
+  if (mode === 'zen') return 'Zen Atlas';
+  return 'Arcade Waves';
+}
+
 export class GameEngine {
   public state: GameState = 'LOADING';
   public region: PlayableRegion = 'Europe';
   public mode: GameMode = 'arcade';
+  public isRevengeRun = false;
 
   public score = 0;
   public hpKm = MAX_HP_KM;
@@ -72,6 +106,9 @@ export class GameEngine {
 
   public remainingSeconds = 12;
   public claimedIds: Map<string, number> = new Map(); // isoNumeric -> palette index
+  public runMisses: RunMissRecord[] = [];
+  public borderHopAnchor: CountryMeta | null = null;
+  public lastClaimedIso: string | null = null;
 
   public powerUps: PowerUpState = {
     charges: 0,
@@ -79,6 +116,7 @@ export class GameEngine {
     streakTowardCharge: 0,
     borderPulseUntil: 0,
     sniperZoomUntil: 0,
+    cryoCompassUntil: 0,
   };
 
   public sessionStats: SessionStats = loadSessionStats();
@@ -86,9 +124,13 @@ export class GameEngine {
   public liveSessionRecordBroken = false;
 
   private featuresById: Map<string, CountryFeature> = new Map();
+  private neighborsById: Map<string, Set<string>> = new Map();
+  private centroidsById: Map<string, [number, number]> = new Map();
   private waveQueue: CountryMeta[] = [];
   private recentlyAskedIds: Set<string> = new Set();
+  private borderHopMissCooldown: string[] = [];
   private wavePromptIndex = 0;
+  private mysteryDropToggle = false;
   private rafId: number | null = null;
   private lastTickTime = 0;
   private pendingTimerId: number | null = null;
@@ -102,8 +144,24 @@ export class GameEngine {
     this.callbacks = callbacks;
   }
 
-  public setFeatures(featuresById: Map<string, CountryFeature>): void {
+  public setTopologyData(
+    featuresById: Map<string, CountryFeature>,
+    neighborsById: Map<string, Set<string>>
+  ): void {
     this.featuresById = featuresById;
+    this.neighborsById = neighborsById;
+    this.centroidsById.clear();
+
+    featuresById.forEach((feat, id) => {
+      const meta = COUNTRIES_DATA[id];
+      const c = geoCentroid(feat);
+      if (Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+        this.centroidsById.set(id, [c[0], c[1]]);
+      } else if (meta) {
+        this.centroidsById.set(id, meta.capitalCoords);
+      }
+    });
+
     this.state = 'START_SCREEN';
     this.callbacks.onStateChange();
   }
@@ -130,12 +188,36 @@ export class GameEngine {
     return Math.max(this.sessionStats.sessionHighScore, this.score);
   }
 
+  public getSessionNemesis(regionOnly = false) {
+    if (!regionOnly) return getSessionNemesis(this.sessionStats);
+    const poolIds = new Set(this.getPlayablePool(this.region).map((c) => c.isoNumeric));
+    return getSessionNemesis(this.sessionStats, poolIds) ?? getSessionNemesis(this.sessionStats);
+  }
+
+  public hasSessionMisses(): boolean {
+    return Object.keys(this.sessionStats.sessionMissLog).length > 0;
+  }
+
+  public isOverdrive(): boolean {
+    return this.mode !== 'zen' && this.multiplier >= 5;
+  }
+
   public isBorderPulseActive(now = performance.now()): boolean {
     return now < this.powerUps.borderPulseUntil;
   }
 
   public isSniperZoomActive(now = performance.now()): boolean {
     return now < this.powerUps.sniperZoomUntil;
+  }
+
+  public isCryoCompassActive(now = performance.now()): boolean {
+    return now < this.powerUps.cryoCompassUntil;
+  }
+
+  public canUseCompassPing(): boolean {
+    if (this.state !== 'ACTIVE_PROMPT' || !this.activePrompt) return false;
+    if (this.mode === 'zen') return true;
+    return this.hpKm > COMPASS_PING_MIN_HP;
   }
 
   public getActiveBorderOpacity(now = performance.now()): number {
@@ -148,9 +230,21 @@ export class GameEngine {
     return this.currentWave ? this.currentWave.borderOpacity : 0.2;
   }
 
-  public startGame(): void {
+  public startGame(options?: { revengeRun?: boolean }): void {
     this.clearTimers();
     this.sound.unlock();
+
+    this.isRevengeRun = Boolean(options?.revengeRun && this.hasSessionMisses());
+    // If launching Revenge Run and current region has zero misses, switch to World so all misses are included
+    if (this.isRevengeRun) {
+      const poolIds = new Set(this.getPlayablePool(this.region).map((c) => c.isoNumeric));
+      const hasInRegion = Object.keys(this.sessionStats.sessionMissLog).some((id) =>
+        poolIds.has(id)
+      );
+      if (!hasInRegion) {
+        this.region = 'World';
+      }
+    }
 
     this.score = 0;
     this.hpKm = MAX_HP_KM;
@@ -161,9 +255,14 @@ export class GameEngine {
     this.attempts = 0;
     this.currentWaveNumber = 1;
     this.claimedIds.clear();
+    this.runMisses = [];
     this.recentlyAskedIds.clear();
+    this.borderHopMissCooldown = [];
+    this.borderHopAnchor = null;
+    this.lastClaimedIso = null;
     this.liveSessionRecordBroken = false;
     this.lastWaveRotation = 0;
+    this.mysteryDropToggle = false;
 
     this.powerUps = {
       charges: this.mode === 'zen' ? 3 : 0,
@@ -171,9 +270,38 @@ export class GameEngine {
       streakTowardCharge: 0,
       borderPulseUntil: 0,
       sniperZoomUntil: 0,
+      cryoCompassUntil: 0,
     };
 
+    if (this.mode === 'border_hop') {
+      this.pickBorderHopAnchor();
+    }
+
     this.beginWave(1);
+  }
+
+  private pickBorderHopAnchor(): void {
+    const pool = this.getPlayablePool();
+    const poolIds = new Set(pool.map((c) => c.isoNumeric));
+
+    // Prefer a connected mainland country (at least 2 regional land neighbors)
+    const connected = pool.filter((c) => {
+      const nbrs = this.neighborsById.get(c.isoNumeric);
+      if (!nbrs) return false;
+      let count = 0;
+      nbrs.forEach((n) => {
+        if (poolIds.has(n)) count += 1;
+      });
+      return count >= 2;
+    });
+
+    const candidates = connected.length > 0 ? connected : pool;
+    const anchor = candidates[Math.floor(Math.random() * candidates.length)] ?? null;
+    if (anchor) {
+      this.borderHopAnchor = anchor;
+      this.claimedIds.set(anchor.isoNumeric, 0);
+      this.lastClaimedIso = anchor.isoNumeric;
+    }
   }
 
   public returnToMenu(): void {
@@ -183,6 +311,7 @@ export class GameEngine {
     this.currentWave = null;
     this.powerUps.borderPulseUntil = 0;
     this.powerUps.sniperZoomUntil = 0;
+    this.powerUps.cryoCompassUntil = 0;
     this.callbacks.onStateChange();
   }
 
@@ -192,7 +321,9 @@ export class GameEngine {
     if (this.mode === 'zen') {
       return {
         waveNumber,
-        name: `Zen Atlas — Tour ${waveNumber}`,
+        name: this.isRevengeRun
+          ? `Zen Revenge — Tour ${waveNumber}`
+          : `Zen Atlas — Tour ${waveNumber}`,
         subtitle: 'UNTIMED EXPLORATION · FULL BORDERS',
         bordersVisible: true,
         borderOpacity: 0.22,
@@ -203,11 +334,59 @@ export class GameEngine {
       };
     }
 
+    if (this.mode === 'border_hop') {
+      const anchorNote =
+        waveNumber === 1 && this.borderHopAnchor
+          ? `ANCHOR: ${this.borderHopAnchor.name.toUpperCase()} · `
+          : '';
+      if (waveNumber === 1) {
+        return {
+          waveNumber: 1,
+          name: this.isRevengeRun ? 'Revenge Border-Hop' : 'Empire Expansion',
+          subtitle: `${anchorNote}LAND NEIGHBORS · +75 LANDLOCKED BRIDGE · 12.0s`,
+          bordersVisible: true,
+          borderOpacity: 0.2,
+          shotClockSeconds: 12.0,
+          promptFormat: 'name',
+          rotationAngle: 0,
+          promptsPerWave,
+        };
+      }
+      if (waveNumber === 2) {
+        return {
+          waveNumber: 2,
+          name: 'Uncharted Frontier',
+          subtitle: 'NO OUTLINES · CONTIGUOUS EXPANSION · 10.0s',
+          bordersVisible: false,
+          borderOpacity: 0,
+          shotClockSeconds: 10.0,
+          promptFormat: 'name',
+          rotationAngle: 0,
+          promptsPerWave,
+        };
+      }
+      return {
+        waveNumber,
+        name: `Imperial Campaign ${waveNumber}`,
+        subtitle: 'NO OUTLINES · MIXED CLUES · 9.0s CLOCK',
+        bordersVisible: false,
+        borderOpacity: 0,
+        shotClockSeconds: 9.0,
+        promptFormat: 'mixed',
+        rotationAngle: 0,
+        promptsPerWave,
+      };
+    }
+
+    // Arcade Waves
+    const revengePrefix =
+      this.isRevengeRun && waveNumber <= 2 ? 'REVENGE · ' : '';
+
     if (waveNumber === 1) {
       return {
         waveNumber: 1,
-        name: "Cartographer's Warm-Up",
-        subtitle: 'BORDERS VISIBLE · 12.0s CLOCK',
+        name: this.isRevengeRun ? 'Nemesis Reckoning' : "Cartographer's Warm-Up",
+        subtitle: `${revengePrefix}BORDERS VISIBLE · 12.0s CLOCK`,
         bordersVisible: true,
         borderOpacity: 0.2,
         shotClockSeconds: 12.0,
@@ -220,7 +399,7 @@ export class GameEngine {
       return {
         waveNumber: 2,
         name: 'No Outlines',
-        subtitle: 'INTERNAL BORDERS HIDDEN · 10.0s CLOCK',
+        subtitle: `${revengePrefix}INTERNAL BORDERS HIDDEN · 10.0s CLOCK`,
         bordersVisible: false,
         borderOpacity: 0,
         shotClockSeconds: 10.0,
@@ -233,7 +412,7 @@ export class GameEngine {
       return {
         waveNumber: 3,
         name: 'Geography Nerd Mode',
-        subtitle: 'CLUES ONLY · NO OUTLINES · 10.0s CLOCK',
+        subtitle: 'CLUES + 2× MYSTERY DROPS · NO OUTLINES · 10.0s',
         bordersVisible: false,
         borderOpacity: 0,
         shotClockSeconds: 10.0,
@@ -255,7 +434,7 @@ export class GameEngine {
     return {
       waveNumber,
       name: 'Tectonic Sudden Death',
-      subtitle: `ROTATED ${degLabel} · MIXED CLUES · 7.5s CLOCK`,
+      subtitle: `ROTATED ${degLabel} · CLUES & MYSTERY DROPS · 7.5s`,
       bordersVisible: false,
       borderOpacity: 0,
       shotClockSeconds: 7.5,
@@ -265,32 +444,132 @@ export class GameEngine {
     };
   }
 
+  private getSortedNemesisCountries(pool: CountryMeta[]): CountryMeta[] {
+    const missLog = this.sessionStats.sessionMissLog;
+    return pool
+      .filter((c) => Boolean(missLog[c.isoNumeric]))
+      .sort((a, b) => {
+        const ma = missLog[a.isoNumeric];
+        const mb = missLog[b.isoNumeric];
+        return mb.totalPenaltyKm - ma.totalPenaltyKm || mb.misses - ma.misses;
+      });
+  }
+
   private buildWaveQueue(waveNumber: number, count: number): CountryMeta[] {
     const pool = this.getPlayablePool();
     if (pool.length === 0) return [];
 
-    // Avoid repeating countries until the region pool is nearly exhausted
     let fresh = pool.filter((c) => !this.recentlyAskedIds.has(c.isoNumeric));
     if (fresh.length < count) {
       this.recentlyAskedIds.clear();
       fresh = [...pool];
     }
 
+    // Revenge Run: prioritize countries from sessionMissLog in Waves 1 & 2!
+    if (this.isRevengeRun && waveNumber <= 2) {
+      const nemeses = this.getSortedNemesisCountries(fresh);
+      const nemesisIds = new Set(nemeses.map((c) => c.isoNumeric));
+      const rest = shuffle(fresh.filter((c) => !nemesisIds.has(c.isoNumeric)));
+      const combined = [...nemeses, ...rest].slice(0, count);
+      combined.forEach((c) => this.recentlyAskedIds.add(c.isoNumeric));
+      return combined;
+    }
+
     if (waveNumber === 1 && this.mode === 'arcade') {
-      // Prioritize Tier 1 & Tier 2 (major & medium countries)
       const tier1 = shuffle(fresh.filter((c) => c.tier === 1));
       const tier2 = shuffle(fresh.filter((c) => c.tier === 2));
       const tier3 = shuffle(fresh.filter((c) => c.tier === 3));
-      const ordered = [...tier1, ...tier2, ...tier3];
-      const selected = ordered.slice(0, count);
+      const selected = [...tier1, ...tier2, ...tier3].slice(0, count);
       selected.forEach((c) => this.recentlyAskedIds.add(c.isoNumeric));
       return shuffle(selected);
     }
 
-    // Wave 2+: Include microstates and full regional diversity
     const selected = shuffle(fresh).slice(0, count);
     selected.forEach((c) => this.recentlyAskedIds.add(c.isoNumeric));
     return selected;
+  }
+
+  /**
+   * Selects the next unclaimed country sharing a land border with claimedIds.
+   * Falls back to the nearest unclaimed country by centroid geodesic distance
+   * when an island chain or isolated enclave is cleared.
+   */
+  public selectNextBorderHopTarget(): CountryMeta | null {
+    const pool = this.getPlayablePool();
+    if (pool.length === 0) return null;
+
+    let unclaimed = pool.filter((c) => !this.claimedIds.has(c.isoNumeric));
+    if (unclaimed.length === 0) {
+      // Entire region conquered! Reset empire with a fresh anchor to continue
+      this.claimedIds.clear();
+      this.borderHopMissCooldown = [];
+      this.pickBorderHopAnchor();
+      unclaimed = pool.filter((c) => !this.claimedIds.has(c.isoNumeric));
+      if (unclaimed.length === 0) return pool[0];
+    }
+
+    const unclaimedById = new Map(unclaimed.map((c) => [c.isoNumeric, c]));
+
+    // Build contiguous frontier from all currently claimed countries
+    const frontierSet = new Set<string>();
+    this.claimedIds.forEach((_paletteIdx, claimedIso) => {
+      const nbrs = this.neighborsById.get(claimedIso);
+      if (!nbrs) return;
+      nbrs.forEach((nbrIso) => {
+        if (unclaimedById.has(nbrIso)) {
+          frontierSet.add(nbrIso);
+        }
+      });
+    });
+
+    if (frontierSet.size > 0) {
+      let frontierCountries = Array.from(frontierSet).map((id) => unclaimedById.get(id)!);
+      const nonCooldown = frontierCountries.filter(
+        (c) => !this.borderHopMissCooldown.includes(c.isoNumeric)
+      );
+      if (nonCooldown.length > 0) frontierCountries = nonCooldown;
+
+      if (this.isRevengeRun) {
+        const nemesisFrontier = this.getSortedNemesisCountries(frontierCountries);
+        if (nemesisFrontier.length > 0) return nemesisFrontier[0];
+      }
+
+      return frontierCountries[Math.floor(Math.random() * frontierCountries.length)];
+    }
+
+    // Fallback: nearest unclaimed country by centroid geodesic distance to claimed territory
+    const referencePoints: [number, number][] = [];
+    if (this.lastClaimedIso && this.centroidsById.has(this.lastClaimedIso)) {
+      referencePoints.push(this.centroidsById.get(this.lastClaimedIso)!);
+    } else {
+      this.claimedIds.forEach((_idx, iso) => {
+        const pt = this.centroidsById.get(iso);
+        if (pt) referencePoints.push(pt);
+      });
+    }
+
+    let candidatePool = unclaimed.filter(
+      (c) => !this.borderHopMissCooldown.includes(c.isoNumeric)
+    );
+    if (candidatePool.length === 0) candidatePool = unclaimed;
+
+    if (referencePoints.length === 0) {
+      return candidatePool[0];
+    }
+
+    let best: CountryMeta = candidatePool[0];
+    let bestDist = Infinity;
+    for (const c of candidatePool) {
+      const cPt = this.centroidsById.get(c.isoNumeric) ?? c.capitalCoords;
+      for (const refPt of referencePoints) {
+        const d = geodesicDistanceKm(refPt, cPt);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
+        }
+      }
+    }
+    return best;
   }
 
   private beginWave(waveNumber: number): void {
@@ -299,11 +578,17 @@ export class GameEngine {
     const pool = this.getPlayablePool();
     const wave = this.buildWaveConfig(waveNumber, pool.length);
     this.currentWave = wave;
-    this.waveQueue = this.buildWaveQueue(waveNumber, wave.promptsPerWave);
+    this.waveQueue =
+      this.mode === 'border_hop' ? [] : this.buildWaveQueue(waveNumber, wave.promptsPerWave);
     this.wavePromptIndex = 0;
     this.state = 'WAVE_TRANSITION';
 
-    this.callbacks.onWaveStart(wave);
+    this.callbacks.onWaveStart(
+      wave,
+      waveNumber === 1 && this.mode === 'border_hop'
+        ? this.borderHopAnchor ?? undefined
+        : undefined
+    );
     this.callbacks.onStateChange();
 
     this.pendingTimerId = window.setTimeout(() => {
@@ -315,9 +600,13 @@ export class GameEngine {
   private loadNextPrompt(): void {
     if (!this.currentWave) return;
 
-    if (this.wavePromptIndex >= this.waveQueue.length) {
-      // Wave cleared!
-      if (this.mode === 'arcade') {
+    const totalInWave =
+      this.mode === 'border_hop'
+        ? this.currentWave.promptsPerWave
+        : this.waveQueue.length;
+
+    if (this.wavePromptIndex >= totalInWave) {
+      if (this.mode !== 'zen') {
         this.hpKm = Math.min(MAX_HP_KM, this.hpKm + WAVE_CLEAR_HEAL_KM);
       }
       this.sound.playWaveClear();
@@ -325,30 +614,63 @@ export class GameEngine {
       return;
     }
 
-    const country = this.waveQueue[this.wavePromptIndex];
-    const fmt = this.currentWave.promptFormat;
-    let promptType: 'name' | 'clue' = 'name';
-    if (fmt === 'clue') {
-      promptType = 'clue';
-    } else if (fmt === 'mixed') {
-      promptType = Math.random() < 0.5 ? 'clue' : 'name';
-    }
+    const country =
+      this.mode === 'border_hop'
+        ? this.selectNextBorderHopTarget()
+        : this.waveQueue[this.wavePromptIndex];
+    if (!country) return;
 
+    const promptIndexInWave = this.wavePromptIndex + 1;
+    this.wavePromptIndex += 1;
+
+    // Check for Mystery Drop Bonus Round (every 4th prompt starting in Wave 3 of Arcade Waves)
+    const isMysteryDrop =
+      this.mode === 'arcade' &&
+      this.currentWaveNumber >= 3 &&
+      promptIndexInWave % 4 === 0;
+
+    let promptType: PromptType = 'name';
     let displayText = country.name;
-    if (promptType === 'clue' && country.nerdClues.length > 0) {
-      displayText =
-        country.nerdClues[Math.floor(Math.random() * country.nerdClues.length)];
+    let antipodeCoords: [number, number] | undefined;
+
+    if (isMysteryDrop) {
+      if (this.region === 'World') {
+        this.mysteryDropToggle = !this.mysteryDropToggle;
+        promptType = this.mysteryDropToggle ? 'coordinate_drop' : 'antipode';
+      } else {
+        promptType = 'coordinate_drop';
+      }
+
+      if (promptType === 'coordinate_drop') {
+        displayText = `LOCATE: ${formatCoordinateDrop(country.capitalCoords)}`;
+      } else {
+        antipodeCoords = computeAntipode(country.capitalCoords);
+        displayText = 'Click the nation opposite the cyan antipode beacon';
+      }
+    } else {
+      const fmt = this.currentWave.promptFormat;
+      if (fmt === 'clue') {
+        promptType = 'clue';
+      } else if (fmt === 'mixed') {
+        promptType = Math.random() < 0.5 ? 'clue' : 'name';
+      }
+
+      if (promptType === 'clue' && country.nerdClues.length > 0) {
+        displayText =
+          country.nerdClues[Math.floor(Math.random() * country.nerdClues.length)];
+      }
     }
 
     this.activePrompt = {
       country,
       displayText,
       promptType,
-      promptIndexInWave: this.wavePromptIndex + 1,
-      totalInWave: this.waveQueue.length,
+      isMysteryDrop,
+      antipodeCoords,
+      promptIndexInWave,
+      totalInWave,
     };
 
-    this.wavePromptIndex += 1;
     this.remainingSeconds = this.currentWave.shotClockSeconds;
     this.state = 'ACTIVE_PROMPT';
     this.callbacks.onPromptChange(this.activePrompt);
@@ -385,15 +707,32 @@ export class GameEngine {
     if (evalRes.isHit) {
       this.hits += 1;
       const activeMultiplier = this.multiplier;
-      const basePoints = 100;
+      const wasOverdrive = this.isOverdrive();
+
+      const basePoints = this.activePrompt.isMysteryDrop ? 200 : 100;
       const speedBonus =
-        this.mode === 'arcade' ? Math.max(0, Math.round(this.remainingSeconds * 10)) : 0;
+        this.mode !== 'zen' ? Math.max(0, Math.round(this.remainingSeconds * 10)) : 0;
       const bullseyeBonus = evalRes.isBullseye ? 50 : 0;
-      const pointsEarned = (basePoints + speedBonus + bullseyeBonus) * activeMultiplier;
+      const isLandlockedBridge =
+        this.mode === 'border_hop' && targetMeta.isLandlocked;
+      const bridgeBonus = isLandlockedBridge ? LANDLOCKED_BRIDGE_BONUS_PTS : 0;
+
+      const overdriveBonus = wasOverdrive ? OVERDRIVE_BONUS_PTS : 0;
+      const overdriveHealKm =
+        wasOverdrive && this.mode !== 'zen' ? OVERDRIVE_HEAL_KM : 0;
+
+      const pointsEarned =
+        (basePoints + speedBonus + bullseyeBonus + bridgeBonus) * activeMultiplier +
+        overdriveBonus;
 
       this.score += pointsEarned;
+      if (overdriveHealKm > 0) {
+        this.hpKm = Math.min(MAX_HP_KM, this.hpKm + overdriveHealKm);
+      }
+
       this.streak += 1;
       if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+      const prevMult = this.multiplier;
       this.multiplier = Math.min(5, 1 + Math.floor(this.streak / 3));
 
       // Power-up charge progression: 1 charge every 5 consecutive hits (max 3)
@@ -410,33 +749,41 @@ export class GameEngine {
         this.powerUps.streakTowardCharge = 0;
       }
 
-      // Live session record check
-      if (
-        this.mode === 'arcade' &&
-        this.score > this.sessionStats.sessionHighScore
-      ) {
+      if (this.mode !== 'zen' && this.score > this.sessionStats.sessionHighScore) {
         this.liveSessionRecordBroken = true;
       }
 
-      // Assign atlas ink-wash color index (0..4)
       if (!this.claimedIds.has(targetMeta.isoNumeric)) {
         this.claimedIds.set(targetMeta.isoNumeric, this.claimedIds.size % 5);
       }
+      this.lastClaimedIso = targetMeta.isoNumeric;
+      this.borderHopMissCooldown = this.borderHopMissCooldown.filter(
+        (id) => id !== targetMeta.isoNumeric
+      );
 
       this.sound.playHit(this.streak);
       if (evalRes.isBullseye) {
         this.sound.playBullseye();
       }
+      if (prevMult < 5 && this.multiplier === 5 && this.mode !== 'zen') {
+        this.sound.playOverdrive();
+      }
 
       const result: HitResult = {
         isHit: true,
         isBullseye: evalRes.isBullseye,
+        isLandlockedBridge,
+        isMysteryDrop: this.activePrompt.isMysteryDrop,
+        isOverdrive: wasOverdrive,
+        overdriveBonus,
+        overdriveHealKm,
         errorKm: 0,
         hpLoss: 0,
         pointsEarned,
         basePoints,
         speedBonus,
         bullseyeBonus,
+        bridgeBonus,
         multiplier: activeMultiplier,
         clickLonLat,
         nearestBorderPoint: evalRes.nearestPoint,
@@ -455,19 +802,46 @@ export class GameEngine {
       this.multiplier = 1;
       this.powerUps.streakTowardCharge = 0;
 
-      const hpLoss = this.mode === 'arcade' ? evalRes.hpLoss : 0;
+      const hpLoss = this.mode !== 'zen' ? evalRes.hpLoss : 0;
       this.hpKm = Math.max(0, this.hpKm - hpLoss);
       this.sound.playMiss();
+
+      // Log miss to both run debrief & persistent sessionMissLog
+      this.runMisses.push({
+        isoNumeric: targetMeta.isoNumeric,
+        name: targetMeta.name,
+        clickLonLat,
+        nearestBorderPoint: evalRes.nearestPoint,
+        errorKm: evalRes.errorKm,
+      });
+      this.sessionStats = recordSessionMiss(
+        targetMeta.isoNumeric,
+        targetMeta.name,
+        this.mode !== 'zen' ? hpLoss : evalRes.errorKm
+      );
+
+      if (this.mode === 'border_hop') {
+        this.borderHopMissCooldown.push(targetMeta.isoNumeric);
+        if (this.borderHopMissCooldown.length > 2) {
+          this.borderHopMissCooldown.shift();
+        }
+      }
 
       const result: HitResult = {
         isHit: false,
         isBullseye: false,
+        isLandlockedBridge: false,
+        isMysteryDrop: this.activePrompt.isMysteryDrop,
+        isOverdrive: false,
+        overdriveBonus: 0,
+        overdriveHealKm: 0,
         errorKm: evalRes.errorKm,
         hpLoss,
         pointsEarned: 0,
         basePoints: 0,
         speedBonus: 0,
         bullseyeBonus: 0,
+        bridgeBonus: 0,
         multiplier: 1,
         clickLonLat,
         nearestBorderPoint: evalRes.nearestPoint,
@@ -476,7 +850,7 @@ export class GameEngine {
       this.callbacks.onHitResult(result);
       this.callbacks.onStateChange();
 
-      if (this.mode === 'arcade' && this.hpKm <= 0) {
+      if (this.mode !== 'zen' && this.hpKm <= 0) {
         this.pendingTimerId = window.setTimeout(() => {
           this.pendingTimerId = null;
           this.triggerGameOver();
@@ -526,7 +900,49 @@ export class GameEngine {
       return true;
     }
 
+    if (type === 'cryo_compass') {
+      if (this.mode === 'zen') return false;
+      this.powerUps.charges -= 1;
+      this.powerUps.cryoCompassUntil = now + CRYO_COMPASS_DURATION_MS;
+      this.sound.playCryoCompass();
+      this.callbacks.onPowerUpTriggered(type);
+      this.callbacks.onStateChange();
+      return true;
+    }
+
     return false;
+  }
+
+  /**
+   * [Space] Tactical Sacrifice: sacrifices 50 km HP (disabled if HP <= 75 km)
+   * to fire a spherical forward-azimuth compass bearing ping from cursor to target.
+   */
+  public triggerCompassPing(originLonLat: [number, number]): CompassPingData | null {
+    if (!this.canUseCompassPing() || !this.activePrompt) return null;
+
+    const hpCost = this.mode === 'zen' ? 0 : COMPASS_PING_HP_COST;
+    this.hpKm = Math.max(0, this.hpKm - hpCost);
+
+    const targetLonLat = this.activePrompt.country.capitalCoords;
+    const bearingDeg = Math.round(computeForwardAzimuth(originLonLat, targetLonLat));
+    const cardinal = bearingToCardinal(bearingDeg);
+    const distKm = geodesicDistanceKm(originLonLat, targetLonLat);
+    const distanceBand = formatDistanceBand(distKm);
+
+    this.sound.playCompassPing();
+
+    const ping: CompassPingData = {
+      originLonLat,
+      targetLonLat,
+      bearingDeg,
+      cardinal,
+      distanceBand,
+      hpCost,
+    };
+
+    this.callbacks.onCompassPing(ping);
+    this.callbacks.onStateChange();
+    return ping;
   }
 
   private handleTimeout(): void {
@@ -542,7 +958,10 @@ export class GameEngine {
     this.hpKm = Math.max(0, this.hpKm - hpLoss);
     this.sound.playMiss();
 
-    this.callbacks.onTimeout(this.activePrompt.country, hpLoss);
+    const target = this.activePrompt.country;
+    this.sessionStats = recordSessionMiss(target.isoNumeric, target.name, hpLoss);
+
+    this.callbacks.onTimeout(target, hpLoss);
     this.callbacks.onStateChange();
 
     if (this.hpKm <= 0) {
@@ -563,11 +982,13 @@ export class GameEngine {
     this.state = 'GAME_OVER';
     this.powerUps.borderPulseUntil = 0;
     this.powerUps.sniperZoomUntil = 0;
+    this.powerUps.cryoCompassUntil = 0;
     this.sound.playGameOver();
 
     const summary = {
       date: new Date().toISOString(),
       region: this.region,
+      mode: formatModeLabel(this.mode),
       score: this.score,
       wave: this.currentWaveNumber,
       bestStreak: this.bestStreak,
@@ -587,6 +1008,8 @@ export class GameEngine {
       attempts: this.attempts,
       isNewSessionRecord: recorded.isNewSessionRecord,
       isNewAllTimeRecord: recorded.isNewAllTimeRecord,
+      claimedIds: new Map(this.claimedIds),
+      runMisses: [...this.runMisses],
     });
     this.callbacks.onStateChange();
   }
@@ -599,8 +1022,10 @@ export class GameEngine {
       const dt = Math.min(0.1, (now - this.lastTickTime) / 1000);
       this.lastTickTime = now;
 
-      if (this.state === 'ACTIVE_PROMPT' && this.mode === 'arcade') {
-        this.remainingSeconds = Math.max(0, this.remainingSeconds - dt);
+      if (this.state === 'ACTIVE_PROMPT' && this.mode !== 'zen') {
+        if (!this.isCryoCompassActive(now)) {
+          this.remainingSeconds = Math.max(0, this.remainingSeconds - dt);
+        }
         this.callbacks.onStateChange();
         if (this.remainingSeconds <= 0) {
           this.handleTimeout();
@@ -608,7 +1033,8 @@ export class GameEngine {
         }
       } else if (
         this.isBorderPulseActive(now) ||
-        this.isSniperZoomActive(now)
+        this.isSniperZoomActive(now) ||
+        this.isCryoCompassActive(now)
       ) {
         this.callbacks.onStateChange();
       }
@@ -634,4 +1060,3 @@ export class GameEngine {
     }
   }
 }
-

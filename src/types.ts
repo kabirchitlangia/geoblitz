@@ -2,7 +2,7 @@ import type { Feature, Geometry } from 'geojson';
 
 export type Region = 'Europe' | 'Asia' | 'Americas' | 'Africa' | 'Oceania';
 export type PlayableRegion = 'Europe' | 'World' | 'Asia' | 'Americas' | 'Africa';
-export type GameMode = 'arcade' | 'zen';
+export type GameMode = 'arcade' | 'border_hop' | 'zen';
 
 export type GameState =
   | 'LOADING'
@@ -12,12 +12,15 @@ export type GameState =
   | 'RESOLUTION_FEEDBACK'
   | 'GAME_OVER';
 
+export type PromptType = 'name' | 'clue' | 'coordinate_drop' | 'antipode';
+
 export interface CountryMeta {
   isoNumeric: string; // 3-digit padded string matching world-atlas ID (e.g., "438")
   name: string;
   region: Region;
   tier: 1 | 2 | 3; // 1 = Large/Famous (Wave 1), 2 = Medium, 3 = Microstate/Hard
-  isMicrostate: boolean; // Enables 14px invisible hit-assist circle
+  isMicrostate: boolean; // Enables 14px invisible hit-assist circle & atlas ring
+  isLandlocked: boolean; // Awards +75 pt Landlocked Bridge bonus in Border-Hop mode
   capital: string;
   capitalCoords: [number, number]; // [longitude, latitude]
   nerdClues: string[]; // 2-3 clues for Wave 3+
@@ -42,7 +45,9 @@ export interface WaveConfig {
 export interface ActivePrompt {
   country: CountryMeta;
   displayText: string;
-  promptType: 'name' | 'clue';
+  promptType: PromptType;
+  isMysteryDrop: boolean;
+  antipodeCoords?: [number, number];
   promptIndexInWave: number;
   totalInWave: number;
 }
@@ -50,16 +55,36 @@ export interface ActivePrompt {
 export interface HitResult {
   isHit: boolean;
   isBullseye: boolean;
+  isLandlockedBridge: boolean;
+  isMysteryDrop: boolean;
+  isOverdrive: boolean;
+  overdriveBonus: number;
+  overdriveHealKm: number;
   errorKm: number;
   hpLoss: number;
   pointsEarned: number;
   basePoints: number;
   speedBonus: number;
   bullseyeBonus: number;
+  bridgeBonus: number;
   multiplier: number;
   clickLonLat: [number, number];
   nearestBorderPoint: [number, number];
   country: CountryMeta;
+}
+
+export interface RunMissRecord {
+  isoNumeric: string;
+  name: string;
+  clickLonLat: [number, number];
+  nearestBorderPoint: [number, number];
+  errorKm: number;
+}
+
+export interface NemesisEntry {
+  name: string;
+  misses: number;
+  totalPenaltyKm: number;
 }
 
 export interface SessionStats {
@@ -67,11 +92,13 @@ export interface SessionStats {
   sessionBestStreak: number;
   sessionHighestWave: number;
   gamesPlayedThisSession: number;
+  sessionMissLog: Record<string, NemesisEntry>;
 }
 
 export interface RunSummary {
   date: string;
   region: PlayableRegion;
+  mode: string;
   score: number;
   wave: number;
   bestStreak: number;
@@ -91,7 +118,20 @@ export interface PowerUpState {
   streakTowardCharge: number; // 0..4 (earns charge at 5)
   borderPulseUntil: number; // performance.now() timestamp
   sniperZoomUntil: number; // performance.now() timestamp
+  cryoCompassUntil: number; // performance.now() timestamp
 }
 
-export type PowerUpType = 'border_pulse' | 'sniper_zoom' | 'shield_repair';
+export type PowerUpType =
+  | 'border_pulse'
+  | 'sniper_zoom'
+  | 'shield_repair'
+  | 'cryo_compass';
 
+export interface CompassPingData {
+  originLonLat: [number, number];
+  targetLonLat: [number, number];
+  bearingDeg: number;
+  cardinal: string;
+  distanceBand: string;
+  hpCost: number;
+}
